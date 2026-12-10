@@ -1,0 +1,9 @@
+{
+  "appId": "ir.sohbat.app",
+  "appName": "SohBat",
+  "webDir": "../web/dist",
+  "backgroundColor": "#171310",
+  "android": {
+    "allowMixedContent": false
+  }
+}

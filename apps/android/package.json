@@ -1,0 +1,17 @@
+{
+  "name": "sohbat-android",
+  "version": "0.1.0",
+  "description": "SohBat Android app (Capacitor shell with background voice service)",
+  "scripts": {
+    "sync": "cap sync android",
+    "build:debug": "cd android && ./gradlew assembleDebug"
+  },
+  "dependencies": {
+    "@capacitor/android": "^8.6.3",
+    "@capacitor/core": "^8.6.3"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.6.3"
+  },
+  "private": true
+}

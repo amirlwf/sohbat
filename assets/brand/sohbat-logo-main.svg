@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="514" height="346" viewBox="0 0 514 346" role="img" aria-labelledby="title desc">
+  <title id="title">SohBat logo</title>
+  <desc id="desc">Orange S-shaped bands around black voice bars with a teal dot.</desc>
+
+  <!-- Top orange band: flat top, rounded right tip, left arm curving down -->
+  <path fill="#E78313" d="M108 27 H322
+    C334 27 337 38 331 52
+    C320 76 304 86 284 86
+    H120
+    C98 86 78 92 63 104
+    C48 116 39 133 37 152
+    C35 174 43 194 60 209
+    C48 200 36 188 29 173
+    C20 154 15 132 17 110
+    C20 84 34 59 55 44
+    C71 32 89 27 108 27 Z"/>
+
+  <!-- Bottom orange band: flat bottom, rounded left tip, right arm curving up -->
+  <path fill="#E78313" d="M244 337 H30
+    C18 337 13 330 17 316
+    C24 294 44 278 68 278
+    H232
+    C254 278 274 272 289 260
+    C304 248 313 231 315 212
+    C316 192 310 174 298 162
+    C314 172 326 188 331 207
+    C337 230 336 254 328 276
+    C318 304 298 326 272 334
+    C263 336 253 337 244 337 Z"/>
+
+  <!-- Black crescents inside the orange arms -->
+  <path fill="#1A191E" d="M110 88
+    C70 95 40 120 38 155
+    C36 190 60 215 94 219
+    C72 205 59 185 59 160
+    C59 130 80 104 110 88 Z"/>
+  <path fill="#1A191E" d="M260 146
+    C295 155 313 180 313 210
+    C313 242 290 268 241 277
+    C270 262 292 240 293 212
+    C294 182 280 160 260 146 Z"/>
+
+  <!-- Voice bars -->
+  <g fill="#1A191E">
+    <rect x="92" y="157" width="19" height="50" rx="9.5"/>
+    <rect x="129" y="134" width="19" height="97" rx="9.5"/>
+    <rect x="166" y="109" width="19" height="146" rx="9.5"/>
+    <rect x="203" y="134" width="19" height="97" rx="9.5"/>
+    <rect x="241" y="157" width="19" height="50" rx="9.5"/>
+  </g>
+
+  <!-- Teal dot -->
+  <circle cx="288" cy="119" r="13" fill="#218483"/>
+</svg>

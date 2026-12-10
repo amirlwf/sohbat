@@ -1,0 +1,86 @@
+# SohBat local development services only.
+#
+# This file is NOT a production deployment file.
+# Do not use it on Sweden servers or any other server.
+# Deployment stays blocked until the user provides the target IP and SSH key.
+#
+# Local use:
+#   cp infra/.env.example infra/.env
+#   docker compose --env-file infra/.env -f infra/docker-compose.local.yml up -d
+#
+# Ports bind to 127.0.0.1 so these services are not exposed to the local network.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sohbat-postgres-local
+    restart: "no"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sohbat}
+      POSTGRES_USER: ${POSTGRES_USER:-sohbat}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sohbat_local_password}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - sohbat-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    container_name: sohbat-redis-local
+    restart: "no"
+    # No password here because this binds to localhost for development only.
+    # Production Redis needs authentication, network isolation, and a persistence decision.
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - sohbat-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: sohbat-livekit-local
+    restart: "no"
+    # Local config uses placeholder keys from livekit.local.yaml.
+    # Keep LIVEKIT_API_KEY and LIVEKIT_API_SECRET in infra/.env in sync with that file.
+    # Pin the image version before any real deployment and generate real secrets outside Git.
+    command: ["--config", "/etc/livekit.yaml"]
+    ports:
+      - "127.0.0.1:${LIVEKIT_PORT:-7880}:7880"
+      - "127.0.0.1:${LIVEKIT_TCP_PORT:-7881}:7881"
+      - "127.0.0.1:${LIVEKIT_UDP_PORT:-7882}:7882/udp"
+    volumes:
+      - ./livekit.local.yaml:/etc/livekit.yaml:ro
+
+  minio:
+    image: minio/minio:latest
+    container_name: sohbat-minio-local
+    restart: "no"
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-sohbat_local}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-sohbat_local_password}
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - sohbat-minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  sohbat-postgres-data:
+  sohbat-redis-data:
+  sohbat-minio-data:

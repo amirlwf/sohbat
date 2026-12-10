@@ -1,0 +1,664 @@
+import cors from '@fastify/cors';
+import websocket from '@fastify/websocket';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import type { AppConfig } from './config.js';
+import { SmartLogger } from './logger.js';
+import { SqliteRepository, type Repository } from './repository.js';
+import {
+  createInviteCode,
+  createOpaqueToken,
+  hashPassword,
+  hashToken,
+  mintLiveKitToken,
+  verifyMissingUserPassword,
+  verifyPassword,
+} from './security.js';
+import type { User } from './types.js';
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    currentUser?: User;
+    logStartedAt?: number;
+    logErrorCode?: string;
+    logEvent?: string;
+    logError?: unknown;
+  }
+  interface FastifyInstance {
+    smartLogger: SmartLogger;
+  }
+}
+
+const VERSION = '0.1';
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const usernameSchema = z
+  .string()
+  .trim()
+  .min(3)
+  .max(32)
+  .regex(/^[A-Za-z0-9_.-]+$/, 'username may contain letters, numbers, dot, dash and underscore');
+
+const registerSchema = z.object({
+  username: usernameSchema,
+  displayName: z.string().trim().min(1).max(64),
+  password: z.string().min(8).max(128),
+});
+
+const loginSchema = z.object({
+  username: usernameSchema,
+  password: z.string().min(1).max(128),
+});
+
+const communitySchema = z.object({
+  name: z.string().trim().min(2).max(80),
+});
+
+const channelSchema = z.object({
+  name: z.string().trim().min(1).max(64),
+  type: z.enum(['voice', 'text']),
+});
+
+class ApiError extends Error {
+  constructor(
+    readonly statusCode: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+class FixedWindowRateLimiter {
+  private readonly buckets = new Map<string, { count: number; resetAt: number }>();
+
+  constructor(
+    private readonly max: number,
+    private readonly windowMs: number,
+  ) {}
+
+  consume(key: string): boolean {
+    const now = Date.now();
+    if (this.buckets.size > 10_000) {
+      for (const [bucketKey, bucket] of this.buckets) {
+        if (bucket.resetAt <= now) this.buckets.delete(bucketKey);
+      }
+    }
+    const bucket = this.buckets.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      this.buckets.set(key, { count: 1, resetAt: now + this.windowMs });
+      return true;
+    }
+    bucket.count += 1;
+    return bucket.count <= this.max;
+  }
+}
+
+interface PresenceSocket {
+  readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  on(event: 'message', listener: (data: Buffer | string) => void): void;
+  on(event: 'close', listener: () => void): void;
+  on(event: 'error', listener: (error?: unknown) => void): void;
+}
+
+type PresenceLogEvent = {
+  event: string;
+  level: 'info' | 'warn' | 'error';
+  message: string;
+  userId?: string;
+  online: number;
+  error?: unknown;
+};
+
+class PresenceHub {
+  private readonly users = new Map<string, { user: User; sockets: Set<PresenceSocket> }>();
+
+  constructor(private readonly onLog?: (event: PresenceLogEvent) => void) {}
+
+  get onlineCount(): number {
+    return this.users.size;
+  }
+
+  private send(socket: PresenceSocket, event: unknown): void {
+    if (socket.readyState === 1) socket.send(JSON.stringify(event));
+  }
+
+  private broadcast(event: unknown, exceptUserId?: string): void {
+    for (const [userId, entry] of this.users) {
+      if (userId === exceptUserId) continue;
+      for (const socket of entry.sockets) this.send(socket, event);
+    }
+  }
+
+  broadcastToUsers(userIds: Iterable<string>, event: unknown): void {
+    for (const userId of new Set(userIds)) {
+      const entry = this.users.get(userId);
+      if (!entry) continue;
+      for (const socket of entry.sockets) this.send(socket, event);
+    }
+  }
+
+  connect(user: User, socket: PresenceSocket): void {
+    const existing = this.users.get(user.id);
+    const isFirstSocket = !existing;
+    if (existing) {
+      existing.user = user;
+      existing.sockets.add(socket);
+    } else {
+      this.users.set(user.id, { user, sockets: new Set([socket]) });
+    }
+
+    this.send(socket, {
+      type: 'presence.snapshot',
+      users: Array.from(this.users.values(), (entry) => entry.user),
+      online: this.users.size,
+    });
+    if (isFirstSocket) {
+      this.broadcast({ type: 'presence.joined', user, online: this.users.size }, user.id);
+    }
+    this.onLog?.({
+      event: 'websocket.connected',
+      level: 'info',
+      message: 'websocket connected',
+      userId: user.id,
+      online: this.users.size,
+    });
+
+    socket.on('message', (data) => {
+      let message: unknown;
+      try {
+        message = JSON.parse(data.toString());
+      } catch {
+        this.onLog?.({
+          event: 'websocket.invalid_message',
+          level: 'warn',
+          message: 'websocket message was not valid JSON',
+          userId: user.id,
+          online: this.users.size,
+        });
+        this.send(socket, { type: 'error', error: 'invalid_json' });
+        return;
+      }
+      if (
+        typeof message === 'object' &&
+        message !== null &&
+        'type' in message &&
+        message.type === 'ping'
+      ) {
+        this.send(socket, { type: 'pong', at: new Date().toISOString() });
+      } else {
+        this.send(socket, { type: 'error', error: 'unsupported_message' });
+      }
+    });
+
+    let closed = false;
+    const disconnect = (error?: unknown) => {
+      if (closed) return;
+      closed = true;
+      const entry = this.users.get(user.id);
+      if (entry) {
+        entry.sockets.delete(socket);
+        if (entry.sockets.size === 0) {
+          this.users.delete(user.id);
+          this.broadcast({ type: 'presence.left', user, online: this.users.size });
+        }
+      }
+      this.onLog?.({
+        event: error ? 'websocket.error' : 'websocket.disconnected',
+        level: error ? 'error' : 'info',
+        message: error ? 'websocket connection error' : 'websocket disconnected',
+        userId: user.id,
+        online: this.users.size,
+        error,
+      });
+    };
+    socket.on('close', () => disconnect());
+    socket.on('error', (error: unknown) => disconnect(error));
+  }
+}
+
+export interface BuildAppOptions {
+  config: AppConfig;
+  repository?: Repository;
+  logger?: boolean;
+  smartLogger?: SmartLogger;
+}
+
+function routeTemplate(request: FastifyRequest): string {
+  const route = request.routeOptions?.url;
+  if (route) return route;
+  const pathname = request.url.split('?')[0] ?? request.url;
+  return pathname.replace(/^\/api\/invites\/[^/]+/, '/api/invites/:code');
+}
+
+function safeRequestId(value: string | string[] | undefined): string {
+  const candidate = Array.isArray(value) ? value[0] : value;
+  return candidate && /^[A-Za-z0-9._:-]{8,128}$/.test(candidate) ? candidate : randomUUID();
+}
+
+function parseBody<T>(schema: z.ZodType<T>, body: unknown): T {
+  const result = schema.safeParse(body);
+  if (!result.success) {
+    throw new ApiError(400, 'validation_error', result.error.issues[0]?.message ?? 'invalid input');
+  }
+  return result.data;
+}
+
+function requireUser(request: FastifyRequest): User {
+  if (!request.currentUser) throw new ApiError(401, 'unauthorized', 'authentication required');
+  return request.currentUser;
+}
+
+export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
+  const repository = options.repository ?? new SqliteRepository(options.config.databasePath);
+  const smartLogger =
+    options.smartLogger ??
+    new SmartLogger({
+      level: options.config.logLevel,
+      filePath: options.config.logFile,
+      maxBytes: options.config.logMaxBytes,
+      maxFiles: options.config.logMaxFiles,
+      stdout: options.config.logToStdout ?? options.logger ?? false,
+    });
+  const presence = new PresenceHub((entry) => {
+    smartLogger.log(entry.level, entry.event, entry.message, {
+      route: '/ws',
+      error: entry.error,
+      context: { userId: entry.userId, online: entry.online },
+    });
+  });
+  const authLimiter = new FixedWindowRateLimiter(
+    options.config.authRateLimitMax,
+    options.config.authRateLimitWindowMs,
+  );
+
+  const app = Fastify({
+    logger: false,
+    trustProxy: false,
+    genReqId: (request) => safeRequestId(request.headers['x-request-id']),
+  });
+  app.decorate('smartLogger', smartLogger);
+  app.decorateRequest('currentUser', undefined);
+  app.decorateRequest('logStartedAt', undefined);
+  app.decorateRequest('logErrorCode', undefined);
+  app.decorateRequest('logEvent', undefined);
+  app.decorateRequest('logError', undefined);
+
+  app.addHook('onRequest', async (request, reply) => {
+    request.logStartedAt = Date.now();
+    reply.header('x-request-id', request.id);
+  });
+
+  app.addHook('onResponse', async (request, reply) => {
+    const status = reply.statusCode;
+    const route = routeTemplate(request);
+    const isAuthRoute = route.startsWith('/api/auth/');
+    const isVoiceRoute = route.startsWith('/api/voice/');
+    const level = status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info';
+    const event =
+      request.logEvent ??
+      (status < 400
+        ? 'request.completed'
+        : isAuthRoute && (status === 401 || status === 429)
+          ? 'auth.failed'
+          : isVoiceRoute
+            ? 'voice.token_failed'
+            : status >= 500
+              ? 'request.unhandled_error'
+              : 'request.rejected');
+    smartLogger.log(
+      level,
+      event,
+      status >= 400 ? 'request failed' : 'request completed',
+      {
+        requestId: String(request.id),
+        method: request.method,
+        route,
+        status,
+        durationMs: Math.max(0, Date.now() - (request.logStartedAt ?? Date.now())),
+        errorCode: request.logErrorCode,
+        error: request.logError,
+        context: request.currentUser ? { userId: request.currentUser.id } : undefined,
+      },
+    );
+  });
+
+  await app.register(cors, {
+    origin(origin, callback) {
+      if (!origin || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+        callback(null, true);
+      } else {
+        callback(null, false);
+      }
+    },
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: ['authorization', 'content-type', 'x-request-id'],
+    exposedHeaders: ['x-request-id'],
+  });
+  await app.register(websocket);
+
+  // Invite, join and voice-token calls legitimately have no JSON body.
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (_request, body, done) => {
+    if (typeof body !== 'string' || body.trim() === '') {
+      done(null, {});
+      return;
+    }
+    try {
+      done(null, JSON.parse(body));
+    } catch {
+      const error = new Error('invalid JSON body') as Error & { statusCode: number };
+      error.statusCode = 400;
+      done(error);
+    }
+  });
+
+  app.addHook('onReady', async () => {
+    smartLogger.info('app.started', 'SohBat API started', {
+      context: { voiceConfigured: Boolean(options.config.livekit) },
+    });
+  });
+
+  app.addHook('onClose', async () => {
+    smartLogger.info('app.shutdown', 'SohBat API shutting down');
+    await repository.close();
+    await smartLogger.close();
+  });
+
+  app.setErrorHandler((error, request, reply) => {
+    const requestId = String(request.id);
+    if (error instanceof ApiError) {
+      request.logErrorCode = error.code;
+      return reply
+        .status(error.statusCode)
+        .send({ error: error.code, message: error.message, requestId });
+    }
+    const statusCode =
+      typeof error === 'object' && error !== null && 'statusCode' in error
+        ? Number(error.statusCode)
+        : 500;
+    if (statusCode >= 400 && statusCode < 500) {
+      request.logErrorCode = 'bad_request';
+      return reply.status(statusCode).send({
+        error: 'bad_request',
+        message: error instanceof Error ? error.message : 'bad request',
+        requestId,
+      });
+    }
+    request.logErrorCode = 'internal_error';
+    request.logEvent = 'request.unhandled_error';
+    request.logError = error;
+    return reply
+      .status(500)
+      .send({ error: 'internal_error', message: 'internal server error', requestId });
+  });
+
+  app.setNotFoundHandler((request, reply) => {
+    request.logErrorCode = 'not_found';
+    return reply
+      .status(404)
+      .send({ error: 'not_found', message: 'route not found', requestId: String(request.id) });
+  });
+
+  const authenticate = async (request: FastifyRequest): Promise<void> => {
+    const authorization = request.headers.authorization;
+    if (!authorization?.startsWith('Bearer ')) {
+      throw new ApiError(401, 'unauthorized', 'bearer token required');
+    }
+    const token = authorization.slice('Bearer '.length).trim();
+    if (!token) throw new ApiError(401, 'unauthorized', 'bearer token required');
+    const user = await repository.findUserBySessionTokenHash(hashToken(token), new Date().toISOString());
+    if (!user) throw new ApiError(401, 'unauthorized', 'invalid or expired session');
+    request.currentUser = user;
+  };
+
+  const issueSession = async (user: User): Promise<string> => {
+    const token = createOpaqueToken();
+    const now = new Date();
+    await repository.createSession({
+      id: randomUUID(),
+      userId: user.id,
+      tokenHash: hashToken(token),
+      expiresAt: new Date(now.getTime() + SESSION_TTL_MS).toISOString(),
+      createdAt: now.toISOString(),
+    });
+    return token;
+  };
+
+  const consumeAuthAttempt = (request: FastifyRequest, username: string): void => {
+    const key = `${request.ip}:${username.toLowerCase()}`;
+    if (!authLimiter.consume(key)) {
+      throw new ApiError(429, 'rate_limited', 'too many authentication attempts');
+    }
+  };
+
+  const requireMembership = async (communityId: string, userId: string) => {
+    const community = await repository.findCommunityById(communityId);
+    if (!community) throw new ApiError(404, 'community_not_found', 'community not found');
+    const role = await repository.getMembershipRole(communityId, userId);
+    if (!role) throw new ApiError(403, 'forbidden', 'community membership required');
+    return { community, role };
+  };
+
+  app.get('/health', async () => ({ ok: true, service: 'sohbat-api', version: VERSION }));
+
+  app.post('/api/auth/register', async (request, reply) => {
+    const input = parseBody(registerSchema, request.body);
+    consumeAuthAttempt(request, input.username);
+    const username = input.username.toLowerCase();
+    const passwordHash = await hashPassword(input.password);
+    let user: User;
+    try {
+      user = await repository.createUser({
+        id: randomUUID(),
+        username,
+        displayName: input.displayName,
+        passwordHash,
+        createdAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('UNIQUE constraint failed')) {
+        throw new ApiError(409, 'username_taken', 'username is already taken');
+      }
+      throw error;
+    }
+    return reply.status(201).send({ token: await issueSession(user), user });
+  });
+
+  app.post('/api/auth/login', async (request) => {
+    const input = parseBody(loginSchema, request.body);
+    consumeAuthAttempt(request, input.username);
+    const stored = await repository.findUserByUsername(input.username.toLowerCase());
+    if (!stored) {
+      await verifyMissingUserPassword(input.password);
+      throw new ApiError(401, 'invalid_credentials', 'invalid username or password');
+    }
+    if (!(await verifyPassword(stored.passwordHash, input.password))) {
+      throw new ApiError(401, 'invalid_credentials', 'invalid username or password');
+    }
+    const { passwordHash: _passwordHash, ...user } = stored;
+    return { token: await issueSession(user), user };
+  });
+
+  app.get('/api/me', { preHandler: authenticate }, async (request) => ({
+    user: requireUser(request),
+  }));
+
+  app.get('/api/communities', { preHandler: authenticate }, async (request) => ({
+    communities: await repository.listCommunitiesForUser(requireUser(request).id),
+  }));
+
+  app.post('/api/communities', { preHandler: authenticate }, async (request, reply) => {
+    const user = requireUser(request);
+    const input = parseBody(communitySchema, request.body);
+    const community = await repository.createCommunity({
+      id: randomUUID(),
+      name: input.name,
+      ownerId: user.id,
+      createdAt: new Date().toISOString(),
+    });
+    presence.broadcastToUsers([user.id], { type: 'community.created', community });
+    return reply.status(201).send({ community });
+  });
+
+  app.get<{ Params: { id: string } }>(
+    '/api/communities/:id/channels',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = requireUser(request);
+      await requireMembership(request.params.id, user.id);
+      return { channels: await repository.listChannels(request.params.id) };
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/communities/:id/channels',
+    { preHandler: authenticate },
+    async (request, reply) => {
+      const user = requireUser(request);
+      const { role } = await requireMembership(request.params.id, user.id);
+      if (role !== 'owner') {
+        throw new ApiError(403, 'forbidden', 'only the community owner can create channels');
+      }
+      const input = parseBody(channelSchema, request.body);
+      const channel = await repository.createChannel({
+        id: randomUUID(),
+        communityId: request.params.id,
+        name: input.name,
+        type: input.type,
+        createdAt: new Date().toISOString(),
+      });
+      presence.broadcastToUsers(await repository.listMemberIds(request.params.id), {
+        type: 'channel.created',
+        channel,
+      });
+      return reply.status(201).send({ channel });
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/communities/:id/invites',
+    { preHandler: authenticate },
+    async (request, reply) => {
+      const user = requireUser(request);
+      const { role } = await requireMembership(request.params.id, user.id);
+      if (role !== 'owner') {
+        throw new ApiError(403, 'forbidden', 'only the community owner can create invites');
+      }
+      const code = createInviteCode();
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + INVITE_TTL_MS).toISOString();
+      await repository.createInvite({
+        id: randomUUID(),
+        communityId: request.params.id,
+        codeHash: hashToken(code),
+        expiresAt,
+        createdAt: now.toISOString(),
+      });
+      return reply.status(201).send({
+        invite: { code, communityId: request.params.id, expiresAt },
+      });
+    },
+  );
+
+  app.post<{ Params: { code: string } }>(
+    '/api/invites/:code/join',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = requireUser(request);
+      const code = request.params.code.trim().toUpperCase();
+      const invite = await repository.findInviteByCodeHash(hashToken(code));
+      if (!invite) throw new ApiError(404, 'invite_not_found', 'invite not found');
+      if (invite.expiresAt <= new Date().toISOString()) {
+        throw new ApiError(410, 'invite_expired', 'invite has expired');
+      }
+      await repository.addMember(invite.communityId, user.id, 'member', new Date().toISOString());
+      const community = await repository.findCommunityById(invite.communityId);
+      if (!community) throw new ApiError(404, 'community_not_found', 'community not found');
+      return { community };
+    },
+  );
+
+  app.post<{ Params: { channelId: string } }>(
+    '/api/voice/:channelId/token',
+    { preHandler: authenticate },
+    async (request, reply: FastifyReply) => {
+      const user = requireUser(request);
+      const channel = await repository.findChannelById(request.params.channelId);
+      if (!channel) throw new ApiError(404, 'channel_not_found', 'channel not found');
+      if (channel.type !== 'voice') {
+        throw new ApiError(400, 'not_voice_channel', 'channel is not a voice channel');
+      }
+      await requireMembership(channel.communityId, user.id);
+      if (!options.config.livekit) {
+        request.logErrorCode = 'voice_not_configured';
+        request.logEvent = 'voice.not_configured';
+        return reply
+          .status(503)
+          .send({ error: 'voice_not_configured', requestId: String(request.id) });
+      }
+      const room = `community-${channel.communityId}-channel-${channel.id}`;
+      try {
+        return {
+          url: options.config.livekit.url,
+          token: mintLiveKitToken(options.config.livekit, user, room),
+          room,
+        };
+      } catch (error) {
+        request.logEvent = 'voice.token_failed';
+        request.logError = error;
+        throw new ApiError(500, 'voice_token_failed', 'voice token could not be created');
+      }
+    },
+  );
+
+  app.get('/api/admin/overview', { preHandler: authenticate }, async (request) => {
+    const user = requireUser(request);
+    if (user.role !== 'admin') throw new ApiError(403, 'forbidden', 'admin role required');
+    return { ...(await repository.counts()), online: presence.onlineCount };
+  });
+
+  app.get<{ Querystring: { limit?: string } }>(
+    '/api/admin/errors',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = requireUser(request);
+      if (user.role !== 'admin') throw new ApiError(403, 'forbidden', 'admin role required');
+      const parsedLimit = request.query.limit === undefined ? 50 : Number(request.query.limit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
+        throw new ApiError(400, 'validation_error', 'limit must be an integer between 1 and 200');
+      }
+      return {
+        errors: smartLogger.recentErrors(parsedLimit),
+        generatedAt: new Date().toISOString(),
+      };
+    },
+  );
+
+  app.get<{ Querystring: { token?: string } }>('/ws', { websocket: true }, async (socket, request) => {
+    const token = request.query.token?.trim();
+    const user = token
+      ? await repository.findUserBySessionTokenHash(hashToken(token), new Date().toISOString())
+      : undefined;
+    if (!user) {
+      request.logErrorCode = 'unauthorized';
+      request.logEvent = 'websocket.unauthorized';
+      smartLogger.warn('websocket.unauthorized', 'websocket authentication failed', {
+        requestId: String(request.id),
+        method: request.method,
+        route: '/ws',
+        status: 401,
+        errorCode: 'unauthorized',
+        context: { online: presence.onlineCount },
+      });
+      socket.close(4401, 'unauthorized');
+      return;
+    }
+    presence.connect(user, socket as PresenceSocket);
+  });
+
+  return app;
+}
