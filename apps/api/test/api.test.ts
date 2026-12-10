@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -386,3 +386,34 @@ async function waitFor(predicate: () => boolean): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
+
+test('api serves the web panel with SPA fallback and keeps JSON 404 for api routes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sohbat-web-'));
+  const webDist = join(dir, 'dist');
+  await mkdir(join(webDist, 'assets'), { recursive: true });
+  await writeFile(join(webDist, 'index.html'), '<h1>SohBat panel</h1>');
+  await writeFile(join(webDist, 'assets', 'app.js'), 'console.log(1)');
+  const app = await buildApp({
+    config: { ...baseConfig(join(dir, 'test.sqlite')), webDistPath: webDist },
+  });
+  try {
+    const root = await app.inject({ method: 'GET', url: '/' });
+    assert.equal(root.statusCode, 200);
+    assert.match(root.body, /SohBat panel/);
+    const spa = await app.inject({ method: 'GET', url: '/some/panel/route' });
+    assert.equal(spa.statusCode, 200);
+    assert.match(spa.body, /SohBat panel/);
+    const asset = await app.inject({ method: 'GET', url: '/assets/app.js' });
+    assert.equal(asset.statusCode, 200);
+    assert.match(asset.headers['content-type'] as string, /javascript/);
+    const traversal = await app.inject({ method: 'GET', url: '/../secret.txt' });
+    assert.equal(traversal.statusCode, 200);
+    assert.match(traversal.body, /SohBat panel/);
+    const api404 = await app.inject({ method: 'GET', url: '/api/nope' });
+    assert.equal(api404.statusCode, 404);
+    assert.equal(api404.json().error, 'not_found');
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

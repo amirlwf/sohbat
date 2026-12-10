@@ -1,0 +1,11 @@
+.git
+.tools
+node_modules
+**/node_modules
+apps/web/dist
+apps/api/dist
+apps/desktop/release
+apps/android/dist
+apps/android/android/app/build
+*.sqlite*
+logs

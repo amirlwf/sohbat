@@ -8,7 +8,7 @@
 
 **Persian-first, low-latency voice communication for gaming squads**
 
-Version 0.1 is **alpha and local-first**. There is no public production server yet. To use it for real, you must run the API and LiveKit yourself or wait for an official deployment.
+Version 0.1 is **alpha and local-first**. There is no official public server, but the server panel installs on your own Linux server with one command (see "One-command server install").
 
 </div>
 
@@ -37,11 +37,42 @@ Voice media does not pass through the API. The API handles accounts, membership,
 | Smart error logging | Implemented in API, desktop, and Android |
 | Desktop | Electron shell with system tray; closing the window does not end the call |
 | Android | Capacitor shell, microphone foreground service, and wired web bridge; final real-device verification is still required |
-| Public ready-to-use server | **Does not exist yet** |
+| Public ready-to-use server | None; one-command install on your own server is ready |
 | Full text chat and files | Planned, not complete |
 | Screen share and camera | Planned |
 | Direct mesh and host mode | Phase 2.5, not implemented yet |
 | Production TURN for NAT/CGNAT | Planned; the local config has no TURN |
+
+## One-command server install (compact panel)
+
+On any Linux server, with a domain (automatic HTTPS via Caddy; recommended for browser voice):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/amirlwf/sohbat/main/install.sh | sudo bash -s -- --domain voice.example.com
+```
+
+Or IP-only (panel on `http://IP:8080`; browsers block the microphone on plain HTTP, desktop/Android apps still work):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/amirlwf/sohbat/main/install.sh | sudo bash -s -- --ip 203.0.113.10
+```
+
+The installer installs Docker if missing, generates LiveKit secrets automatically (`.env`, mode 600, in `/opt/sohbat`), starts three compact containers (panel+API, LiveKit, Caddy), and installs the CLI. The first registered account becomes admin. The panel URL is the server address to enter in the apps.
+
+Ports: domain mode `80/tcp` + `443/tcp`, IP mode `8080/tcp`; both need `7881/tcp` and `50000-50100/udp` for voice.
+
+CLI commands:
+
+```bash
+sohbat status     # containers and panel URL
+sohbat logs       # live logs (api | voice | panel)
+sohbat restart    # restart
+sohbat update     # update, keeping data and secrets
+sohbat backup     # back up database and config (contains secrets; keep private)
+sohbat doctor     # check Docker, health, ports
+sohbat url        # panel URL
+sohbat uninstall  # remove containers and CLI (data kept; --purge --yes deletes all)
+```
 
 ## How it works
 

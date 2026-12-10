@@ -1,8 +1,8 @@
 import { addClientLog } from './lib/clientLog';
-import { DEFAULT_API_URL, getStoredApiUrl, setStoredApiUrl } from './lib/serverAddress';
+import { getDefaultApiUrl, getStoredApiUrl, setStoredApiUrl } from './lib/serverAddress';
 import type { AdminErrorSummary, AdminOverview, Channel, Community, Invite, User } from './types';
 
-const BUILD_API_URL = (import.meta.env.VITE_API_URL as string | undefined) ?? DEFAULT_API_URL;
+const BUILD_API_URL = getDefaultApiUrl(import.meta.env.VITE_API_URL as string | undefined);
 const TOKEN_KEY = 'sohbat.token';
 
 /** Current API origin, read fresh so a server change applies immediately. */

@@ -2,6 +2,9 @@ import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import path from 'node:path';
 import { z } from 'zod';
 import type { AppConfig } from './config.js';
 import { SmartLogger } from './logger.js';
@@ -396,7 +399,57 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       .send({ error: 'internal_error', message: 'internal server error', requestId });
   });
 
-  app.setNotFoundHandler((request, reply) => {
+  const webDistPath = options.config.webDistPath
+    ? path.resolve(options.config.webDistPath)
+    : undefined;
+  const mimeTypes: Record<string, string> = {
+    '.css': 'text/css; charset=utf-8',
+    '.html': 'text/html; charset=utf-8',
+    '.ico': 'image/x-icon',
+    '.jpg': 'image/jpeg',
+    '.js': 'text/javascript; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.png': 'image/png',
+    '.svg': 'image/svg+xml',
+    '.webmanifest': 'application/manifest+json',
+    '.woff': 'font/woff',
+    '.woff2': 'font/woff2',
+  };
+
+  app.setNotFoundHandler(async (request, reply) => {
+    const pathname = decodeURIComponent(request.url.split('?')[0] ?? '/');
+    const isApiPath =
+      pathname === '/health' || pathname === '/ws' || pathname.startsWith('/api/');
+    if (webDistPath && request.method === 'GET' && !isApiPath) {
+      const requested = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+      const candidate = path.resolve(webDistPath, requested);
+      const insideDist =
+        candidate === webDistPath || candidate.startsWith(`${webDistPath}${path.sep}`);
+      const filePath = insideDist ? candidate : path.join(webDistPath, 'index.html');
+      try {
+        const info = await stat(filePath);
+        if (info.isFile()) {
+          const ext = path.extname(filePath).toLowerCase();
+          reply.header('content-type', mimeTypes[ext] ?? 'application/octet-stream');
+          reply.header(
+            'cache-control',
+            ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable',
+          );
+          return reply.send(createReadStream(filePath));
+        }
+      } catch {
+        // SPA routes fall through to index.html below.
+      }
+      const indexPath = path.join(webDistPath, 'index.html');
+      try {
+        await stat(indexPath);
+        reply.header('content-type', mimeTypes['.html']);
+        reply.header('cache-control', 'no-cache');
+        return reply.send(createReadStream(indexPath));
+      } catch {
+        // Missing web build: keep the JSON 404 contract.
+      }
+    }
     request.logErrorCode = 'not_found';
     return reply
       .status(404)

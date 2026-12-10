@@ -67,3 +67,35 @@ export function setStoredApiUrl(
   storage?.setItem(API_URL_KEY, normalized);
   return normalized;
 }
+
+export interface LocationLike {
+  protocol: string;
+  hostname: string;
+  port: string;
+  origin: string;
+}
+
+/**
+ * Default API origin. When the panel is served by a SohBat server (domain or
+ * IP:8080) it talks to that same origin with no setup. Desktop (ephemeral
+ * 127.0.0.1 port), Android (https://localhost) and Vite dev keep the local
+ * API default, and an explicit build-time VITE_API_URL always wins.
+ */
+export function getDefaultApiUrl(
+  buildApiUrl?: string,
+  location: LocationLike | null =
+    typeof window === 'undefined' ? null : window.location,
+): string {
+  if (buildApiUrl?.trim()) {
+    try {
+      return normalizeServerAddress(buildApiUrl);
+    } catch {
+      // Fall through to same-origin/local default on a bad build value.
+    }
+  }
+  if (location && (location.protocol === 'http:' || location.protocol === 'https:')) {
+    const localHost = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+    if (!localHost || location.port === '8787') return location.origin;
+  }
+  return DEFAULT_API_URL;
+}

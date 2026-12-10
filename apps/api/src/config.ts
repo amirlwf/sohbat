@@ -16,6 +16,7 @@ export interface AppConfig {
   logMaxBytes?: number;
   logMaxFiles?: number;
   logToStdout?: boolean;
+  webDistPath?: string;
 }
 
 const LOG_LEVELS: LogLevel[] = ['debug', 'info', 'warn', 'error', 'fatal'];
@@ -49,5 +50,6 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AppConfig {
     logMaxBytes: parsePositiveInt(env.LOG_MAX_BYTES, 5 * 1024 * 1024, 100 * 1024 * 1024),
     logMaxFiles: parsePositiveInt(env.LOG_MAX_FILES, 5, 20),
     logToStdout: env.LOG_STDOUT?.trim().toLowerCase() !== 'false',
+    webDistPath: env.WEB_DIST_PATH?.trim() || undefined,
   };
 }

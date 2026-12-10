@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# sohbat - compact SohBat server CLI (installed to /usr/local/bin/sohbat).
+set -euo pipefail
+
+SOHBAT_DIR="${SOHBAT_DIR:-/opt/sohbat}"
+COMPOSE_FILE="$SOHBAT_DIR/docker-compose.yml"
+ENV_FILE="$SOHBAT_DIR/.env"
+
+die() { echo "sohbat: $*" >&2; exit 1; }
+
+[ -f "$COMPOSE_FILE" ] || die "not installed in $SOHBAT_DIR (run install.sh first)"
+[ -f "$ENV_FILE" ] || die "missing $ENV_FILE"
+
+# Read only non-secret display values; never print secrets.
+env_value() {
+  local key="$1" line
+  line="$(grep -E "^${key}=" "$ENV_FILE" | tail -n 1 || true)"
+  printf '%s' "${line#*=}"
+}
+
+compose() {
+  if docker compose version >/dev/null 2>&1; then
+    docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
+  elif command -v docker-compose >/dev/null 2>&1; then
+    docker-compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
+  else
+    die "docker compose not found; run: sohbat doctor"
+  fi
+}
+
+panel_url() {
+  local url
+  url="$(env_value PANEL_URL)"
+  [ -n "$url" ] && printf '%s\n' "$url" || echo "(PANEL_URL not set in $ENV_FILE)"
+}
+
+usage() {
+  cat <<'EOF'
+SohBat server CLI
+
+Usage: sohbat <command> [options]
+
+  status            Show containers and panel URL
+  start             Start SohBat
+  stop              Stop SohBat (data is kept)
+  restart           Restart SohBat
+  logs [service]    Follow logs: api | voice | panel (default: all)
+  update            Download latest source and rebuild (data/secrets kept)
+  backup            Back up database, config and secrets to backups/
+  doctor            Check Docker, containers, health endpoint and disk
+  url               Print the panel URL (use it as server address in apps)
+  uninstall [--purge --yes]
+                    Remove containers and CLI; --purge also deletes data
+EOF
+}
+
+cmd="${1:-help}"
+[ $# -gt 0 ] && shift || true
+
+case "$cmd" in
+  status)
+    compose ps
+    echo "Panel: $(panel_url)"
+    ;;
+  start) compose up -d ;;
+  stop) compose down ;;
+  restart) compose restart ;;
+  logs)
+    case "${1:-all}" in
+      api) compose logs -f --tail=200 sohbat ;;
+      voice) compose logs -f --tail=200 livekit ;;
+      panel) compose logs -f --tail=200 caddy ;;
+      all) compose logs -f --tail=200 ;;
+      *) die "unknown log service: $1 (api|voice|panel)" ;;
+    esac
+    ;;
+  url) panel_url ;;
+  update)
+    installer="$SOHBAT_DIR/src/install.sh"
+    [ -f "$installer" ] || die "installer not found at $installer"
+    domain="$(env_value SOHBAT_DOMAIN)"
+    ip="$(env_value SOHBAT_IP)"
+    if [ -n "$domain" ]; then
+      SOHBAT_DIR="$SOHBAT_DIR" bash "$installer" --domain "$domain" --dir "$SOHBAT_DIR" --update
+    elif [ -n "$ip" ]; then
+      SOHBAT_DIR="$SOHBAT_DIR" bash "$installer" --ip "$ip" --dir "$SOHBAT_DIR" --update
+    else
+      die "cannot tell domain/IP from $ENV_FILE"
+    fi
+    ;;
+  backup)
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    dest="$SOHBAT_DIR/backups/sohbat-backup-$stamp.tar.gz"
+    mkdir -p "$SOHBAT_DIR/backups"
+    was_running=0
+    if compose ps --status running --services 2>/dev/null | grep -qx sohbat; then
+      was_running=1
+      compose stop sohbat >/dev/null
+    fi
+    tar -czf "$dest" -C "$SOHBAT_DIR" data .env livekit.yaml Caddyfile docker-compose.yml
+    chmod 600 "$dest"
+    [ "$was_running" = 1 ] && compose start sohbat >/dev/null
+    echo "Backup written: $dest"
+    echo "It contains secrets - keep it private."
+    ;;
+  doctor)
+    fail=0
+    check() {
+      if eval "$2" >/dev/null 2>&1; then echo "OK   $1"; else echo "FAIL $1"; fail=1; fi
+    }
+    check "docker daemon" "docker info"
+    check "docker compose" "docker compose version || docker-compose version"
+    check "containers running" "compose ps --status running --services | grep -qx sohbat"
+    url="$(panel_url)"
+    if command -v curl >/dev/null 2>&1; then
+      check "health endpoint $url/health" "curl -fsS --max-time 10 '$url/health'"
+    fi
+    echo "Disk:"; df -h "$SOHBAT_DIR" | tail -n 1
+    echo "Panel: $url"
+    echo "Open ports: 80/tcp 443/tcp (domain) or 8080/tcp (IP), 7881/tcp, 50000-50100/udp"
+    exit "$fail"
+    ;;
+  uninstall)
+    purge=0; yes=0
+    for arg in "$@"; do
+      case "$arg" in
+        --purge) purge=1 ;;
+        --yes) yes=1 ;;
+        *) die "unknown option: $arg" ;;
+      esac
+    done
+    compose down
+    rm -f /usr/local/bin/sohbat
+    if [ "$purge" = 1 ]; then
+      [ "$yes" = 1 ] || die "refusing to delete data without --yes"
+      rm -rf "$SOHBAT_DIR"
+      echo "SohBat removed including data in $SOHBAT_DIR"
+    else
+      echo "SohBat stopped and CLI removed. Data kept in $SOHBAT_DIR"
+    fi
+    ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; die "unknown command: $cmd" ;;
+esac
