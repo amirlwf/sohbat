@@ -90,6 +90,8 @@ compose() {
 
 # --- Source ---------------------------------------------------------------
 mkdir -p "$INSTALL_DIR/data" "$INSTALL_DIR/logs" "$INSTALL_DIR/backups"
+# API container runs as node (uid 1000); bind-mounted dirs must be writable.
+chown -R 1000:1000 "$INSTALL_DIR/data" "$INSTALL_DIR/logs"
 tmp_src="$(mktemp -d)"
 trap 'rm -rf "$tmp_src"' EXIT
 if [ -n "$SOURCE_DIR" ]; then
