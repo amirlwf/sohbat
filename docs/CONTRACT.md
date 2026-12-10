@@ -12,6 +12,9 @@ Base URL in local development: `http://localhost:8787`
 - `POST /api/auth/register` `{ username, displayName, password }` -> `{ token, user }`
 - `POST /api/auth/login` `{ username, password }` -> `{ token, user }`
 - `GET /api/me` bearer token -> `{ user }`
+- `PUT /api/me/avatar` bearer token, raw binary body (client-compressed JPEG/WebP/PNG, max 262144 bytes) -> `{ user, avatar: { hasAvatar: true, avatarVersion, contentType, byteSize } }`; oversized -> HTTP 413 `{ error: "avatar_too_large" }`, non-image or header/magic mismatch -> HTTP 400 `{ error: "invalid_avatar" }`
+- `DELETE /api/me/avatar` bearer token -> `{ user, avatar: { hasAvatar: false, avatarVersion } }` (idempotent)
+- `GET /api/users/:id/avatar` bearer token -> image bytes with `Content-Type`, strong `ETag`, `Cache-Control: private, no-cache`; `If-None-Match` -> HTTP 304; no avatar or unknown user -> HTTP 404 `{ error: "avatar_not_found" }`. Clients may append `?v=<avatarVersion>` as their cache key.
 - `GET /api/communities` bearer token -> `{ communities: Community[] }`
 - `POST /api/communities` admin only `{ name }` -> `{ community }`
 - `GET /api/communities/:id/channels` -> `{ channels: Channel[] }`
@@ -25,13 +28,15 @@ Base URL in local development: `http://localhost:8787`
 
 The first registered account is admin. Regular users who try admin-only creation or user-management routes receive HTTP 403 `{ error: "admin_required" }`. Members can still join by invite and use voice channels.
 
-User: `{ id, username, displayName, role: "user" | "admin", createdAt }`
+User: `{ id, username, displayName, role: "user" | "admin", createdAt, hasAvatar, avatarVersion }`
+
+Avatar rules: a user can only change or delete their own avatar; any logged-in user may fetch another user's avatar for display. The image is compressed in the app before upload and stored on the server the user selected, as a BLOB in the same SQLite database (so database backups include avatars and there is no filesystem path to traverse). The server validates magic bytes and basic trailer/size sanity, not just the declared `Content-Type`. `avatarVersion` starts at 0 and increments on every upload and on deletion.
 Community: `{ id, name, ownerId, memberCount, createdAt }`
 Channel: `{ id, communityId, name, type, position, createdAt }`
 
 ## Realtime
 WebSocket path: `/ws?token=<session-token>`
-Server events: `presence.snapshot`, `presence.joined`, `presence.left`, `channel.created`, `community.created`. Presence users contain only `id`, `username`, `displayName`, and `role`.
+Server events: `presence.snapshot`, `presence.joined`, `presence.left`, `presence.updated`, `channel.created`, `community.created`. Presence users contain only `id`, `username`, `displayName`, `role`, `hasAvatar`, and `avatarVersion`. `presence.updated` is broadcast when a user's avatar changes or is deleted.
 Client may send `{ "type": "ping" }`; server replies `{ "type": "pong", "at": ISO }`.
 
 ## Voice decision

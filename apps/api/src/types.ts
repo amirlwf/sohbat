@@ -8,6 +8,27 @@ export interface User {
   displayName: string;
   role: UserRole;
   createdAt: string;
+  /** True when the user currently has a profile picture on this server. */
+  hasAvatar: boolean;
+  /**
+   * Monotonic avatar revision. Starts at 0, increments on every upload and
+   * on deletion, so clients can cache-bust `GET /api/users/:id/avatar?v=…`
+   * and tell a changed/removed avatar apart from a stale cached copy.
+   */
+  avatarVersion: number;
+}
+
+export type AvatarContentType = 'image/jpeg' | 'image/png' | 'image/webp';
+
+export interface StoredAvatar {
+  userId: string;
+  contentType: AvatarContentType;
+  data: Buffer;
+  byteSize: number;
+  /** Strong ETag value (quoted) derived from the image bytes. */
+  etag: string;
+  version: number;
+  updatedAt: string;
 }
 
 export interface Community {

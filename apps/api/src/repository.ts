@@ -2,10 +2,12 @@ import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type {
+  AvatarContentType,
   Channel,
   ChannelType,
   Community,
   MembershipRole,
+  StoredAvatar,
   StoredInvite,
   StoredUser,
   User,
@@ -63,6 +65,22 @@ export interface Repository {
     userId: string,
     role: User['role'],
   ): Promise<User | 'not_found' | 'last_admin'>;
+  /**
+   * Avatar storage decision: the (client-compressed, <=256KB) image is kept
+   * as a BLOB in the same SQLite database as the rest of the server data.
+   * That keeps profile pictures inside the normal database backup, avoids
+   * orphaned files, and removes any filesystem path / traversal surface.
+   */
+  setAvatar(input: {
+    userId: string;
+    contentType: AvatarContentType;
+    data: Buffer;
+    etag: string;
+    updatedAt: string;
+  }): Promise<User | undefined>;
+  /** Idempotent: deleting when no avatar exists still returns the user. */
+  deleteAvatar(userId: string): Promise<User | undefined>;
+  getAvatar(userId: string): Promise<StoredAvatar | undefined>;
 }
 
 interface UserRow {
@@ -72,7 +90,24 @@ interface UserRow {
   role: 'user' | 'admin';
   password_hash: string;
   created_at: string;
+  avatar_version: number;
+  has_avatar: number;
 }
+
+interface AvatarRow {
+  user_id: string;
+  content_type: AvatarContentType;
+  data: Buffer;
+  byte_size: number;
+  etag: string;
+  version: number;
+  updated_at: string;
+}
+
+/** Every user read goes through this so hasAvatar/avatarVersion stay true. */
+const USER_SELECT = `SELECT users.*,
+  EXISTS(SELECT 1 FROM avatars WHERE avatars.user_id = users.id) AS has_avatar
+  FROM users`;
 
 interface CommunityRow {
   id: string;
@@ -105,6 +140,8 @@ const toUser = (row: UserRow): User => ({
   displayName: row.display_name,
   role: row.role,
   createdAt: row.created_at,
+  hasAvatar: row.has_avatar === 1,
+  avatarVersion: row.avatar_version ?? 0,
 });
 
 const toCommunity = (row: CommunityRow): Community => ({
@@ -198,7 +235,24 @@ export class SqliteRepository implements Repository {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS invites_community_id_idx ON invites(community_id);
+
+      CREATE TABLE IF NOT EXISTS avatars (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        content_type TEXT NOT NULL CHECK (content_type IN ('image/jpeg', 'image/png', 'image/webp')),
+        data BLOB NOT NULL,
+        byte_size INTEGER NOT NULL,
+        etag TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      );
     `);
+    // Additive migration for databases created before avatars existed.
+    const userColumns = this.db.pragma('table_info(users)') as Array<{ name: string }>;
+    if (!userColumns.some((column) => column.name === 'avatar_version')) {
+      this.db.exec(
+        'ALTER TABLE users ADD COLUMN avatar_version INTEGER NOT NULL DEFAULT 0',
+      );
+    }
   }
 
   async createUser(input: Parameters<Repository['createUser']>[0]): Promise<User> {
@@ -219,6 +273,8 @@ export class SqliteRepository implements Repository {
         displayName: input.displayName,
         role,
         createdAt: input.createdAt,
+        hasAvatar: false,
+        avatarVersion: 0,
       };
     });
     return create();
@@ -226,13 +282,13 @@ export class SqliteRepository implements Repository {
 
   async findUserByUsername(username: string): Promise<StoredUser | undefined> {
     const row = this.db
-      .prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE')
+      .prepare(`${USER_SELECT} WHERE users.username = ? COLLATE NOCASE`)
       .get(username) as UserRow | undefined;
     return row ? { ...toUser(row), passwordHash: row.password_hash } : undefined;
   }
 
   async findUserById(id: string): Promise<User | undefined> {
-    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+    const row = this.db.prepare(`${USER_SELECT} WHERE users.id = ?`).get(id) as
       | UserRow
       | undefined;
     return row ? toUser(row) : undefined;
@@ -250,7 +306,8 @@ export class SqliteRepository implements Repository {
   async findUserBySessionTokenHash(tokenHash: string, nowIso: string): Promise<User | undefined> {
     const row = this.db
       .prepare(
-        `SELECT users.*
+        `SELECT users.*,
+           EXISTS(SELECT 1 FROM avatars WHERE avatars.user_id = users.id) AS has_avatar
          FROM sessions
          JOIN users ON users.id = sessions.user_id
          WHERE sessions.token_hash = ? AND sessions.expires_at > ?`,
@@ -411,7 +468,7 @@ export class SqliteRepository implements Repository {
 
   async listUsers(): Promise<User[]> {
     const rows = this.db
-      .prepare('SELECT * FROM users ORDER BY created_at ASC, username ASC')
+      .prepare(`${USER_SELECT} ORDER BY users.created_at ASC, users.username ASC`)
       .all() as UserRow[];
     return rows.map(toUser);
   }
@@ -421,7 +478,7 @@ export class SqliteRepository implements Repository {
     role: User['role'],
   ): Promise<User | 'not_found' | 'last_admin'> {
     const update = this.db.transaction((): User | 'not_found' | 'last_admin' => {
-      const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as
+      const row = this.db.prepare(`${USER_SELECT} WHERE users.id = ?`).get(userId) as
         | UserRow
         | undefined;
       if (!row) return 'not_found';
@@ -435,5 +492,76 @@ export class SqliteRepository implements Repository {
       return { ...toUser(row), role };
     });
     return update();
+  }
+
+  async setAvatar(input: Parameters<Repository['setAvatar']>[0]): Promise<User | undefined> {
+    const update = this.db.transaction((): User | undefined => {
+      const exists = this.db.prepare('SELECT id FROM users WHERE id = ?').get(input.userId);
+      if (!exists) return undefined;
+      this.db
+        .prepare('UPDATE users SET avatar_version = avatar_version + 1 WHERE id = ?')
+        .run(input.userId);
+      const { avatar_version: version } = this.db
+        .prepare('SELECT avatar_version FROM users WHERE id = ?')
+        .get(input.userId) as { avatar_version: number };
+      this.db
+        .prepare(
+          `INSERT INTO avatars (user_id, content_type, data, byte_size, etag, version, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             content_type = excluded.content_type,
+             data = excluded.data,
+             byte_size = excluded.byte_size,
+             etag = excluded.etag,
+             version = excluded.version,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.userId,
+          input.contentType,
+          input.data,
+          input.data.length,
+          input.etag,
+          version,
+          input.updatedAt,
+        );
+      const row = this.db.prepare(`${USER_SELECT} WHERE users.id = ?`).get(input.userId) as UserRow;
+      return toUser(row);
+    });
+    return update();
+  }
+
+  async deleteAvatar(userId: string): Promise<User | undefined> {
+    const update = this.db.transaction((): User | undefined => {
+      const exists = this.db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
+      if (!exists) return undefined;
+      const removed = this.db.prepare('DELETE FROM avatars WHERE user_id = ?').run(userId);
+      if (removed.changes > 0) {
+        // Bump the revision so clients drop any cached copy of the old image.
+        this.db
+          .prepare('UPDATE users SET avatar_version = avatar_version + 1 WHERE id = ?')
+          .run(userId);
+      }
+      const row = this.db.prepare(`${USER_SELECT} WHERE users.id = ?`).get(userId) as UserRow;
+      return toUser(row);
+    });
+    return update();
+  }
+
+  async getAvatar(userId: string): Promise<StoredAvatar | undefined> {
+    const row = this.db.prepare('SELECT * FROM avatars WHERE user_id = ?').get(userId) as
+      | AvatarRow
+      | undefined;
+    return row
+      ? {
+          userId: row.user_id,
+          contentType: row.content_type,
+          data: row.data,
+          byteSize: row.byte_size,
+          etag: row.etag,
+          version: row.version,
+          updatedAt: row.updated_at,
+        }
+      : undefined;
   }
 }

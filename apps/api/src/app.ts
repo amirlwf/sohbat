@@ -1,7 +1,7 @@
 import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -18,7 +18,7 @@ import {
   verifyMissingUserPassword,
   verifyPassword,
 } from './security.js';
-import type { User } from './types.js';
+import type { AvatarContentType, User } from './types.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -36,6 +36,8 @@ declare module 'fastify' {
 const VERSION = '0.1';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Hard cap for a client-compressed avatar. Enforced by Fastify bodyLimit. */
+export const AVATAR_MAX_BYTES = 256 * 1024;
 
 const usernameSchema = z
   .string()
@@ -73,7 +75,41 @@ const publicPresenceUser = (user: User) => ({
   username: user.username,
   displayName: user.displayName,
   role: user.role,
+  hasAvatar: user.hasAvatar,
+  avatarVersion: user.avatarVersion,
 });
+
+/**
+ * Detect the real image type from magic bytes (and basic trailer/size
+ * sanity), never from the client-supplied Content-Type alone.
+ */
+export function detectAvatarType(data: Buffer): AvatarContentType | undefined {
+  if (data.length < 12) return undefined;
+  // JPEG: SOI + marker, and EOI at the end.
+  if (
+    data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff &&
+    data[data.length - 2] === 0xff && data[data.length - 1] === 0xd9
+  ) {
+    return 'image/jpeg';
+  }
+  // PNG: 8-byte signature and an IEND chunk at the end.
+  const pngSignature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (
+    pngSignature.every((byte, index) => data[index] === byte) &&
+    data.subarray(data.length - 12).includes(Buffer.from('IEND', 'ascii'))
+  ) {
+    return 'image/png';
+  }
+  // WebP: RIFF container whose declared size matches the body, WEBP form.
+  if (
+    data.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    data.subarray(8, 12).toString('ascii') === 'WEBP' &&
+    data.readUInt32LE(4) === data.length - 8
+  ) {
+    return 'image/webp';
+  }
+  return undefined;
+}
 
 class ApiError extends Error {
   constructor(
@@ -146,6 +182,13 @@ class PresenceHub {
       if (userId === exceptUserId) continue;
       for (const socket of entry.sockets) this.send(socket, event);
     }
+  }
+
+  /** Tell everyone (including the user) that a public profile field changed. */
+  updateUser(user: User): void {
+    const entry = this.users.get(user.id);
+    if (entry) entry.user = user;
+    this.broadcast({ type: 'presence.updated', user: publicPresenceUser(user), online: this.users.size });
   }
 
   broadcastToUsers(userIds: Iterable<string>, event: unknown): void {
@@ -253,7 +296,9 @@ function routeTemplate(request: FastifyRequest): string {
   const route = request.routeOptions?.url;
   if (route) return route;
   const pathname = request.url.split('?')[0] ?? request.url;
-  return pathname.replace(/^\/api\/invites\/[^/]+/, '/api/invites/:code');
+  return pathname
+    .replace(/^\/api\/invites\/[^/]+/, '/api/invites/:code')
+    .replace(/^\/api\/users\/[^/]+\/avatar$/, '/api/users/:id/avatar');
 }
 
 function safeRequestId(value: string | string[] | undefined): string {
@@ -296,6 +341,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     options.config.authRateLimitMax,
     options.config.authRateLimitWindowMs,
   );
+  const avatarLimiter = new FixedWindowRateLimiter(30, 60 * 60 * 1000);
 
   const app = Fastify({
     logger: false,
@@ -356,9 +402,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         callback(null, false);
       }
     },
-    methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['authorization', 'content-type', 'x-request-id'],
-    exposedHeaders: ['x-request-id'],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['authorization', 'content-type', 'x-request-id', 'if-none-match'],
+    exposedHeaders: ['x-request-id', 'etag'],
   });
   await app.register(websocket);
 
@@ -376,6 +422,14 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       done(error);
     }
   });
+
+  // Avatar upload is a raw binary body. The bytes are validated by magic
+  // bytes in the route; the declared type is only cross-checked.
+  for (const contentType of ['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream']) {
+    app.addContentTypeParser(contentType, { parseAs: 'buffer' }, (_request, body, done) => {
+      done(null, body);
+    });
+  }
 
   app.addHook('onReady', async () => {
     smartLogger.info('app.started', 'SohBat API started', {
@@ -401,6 +455,15 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       typeof error === 'object' && error !== null && 'statusCode' in error
         ? Number(error.statusCode)
         : 500;
+    if (statusCode === 413 && routeTemplate(request) === '/api/me/avatar') {
+      request.logErrorCode = 'avatar_too_large';
+      request.logEvent = 'avatar.rejected';
+      return reply.status(413).send({
+        error: 'avatar_too_large',
+        message: `avatar must be at most ${AVATAR_MAX_BYTES} bytes`,
+        requestId,
+      });
+    }
     if (statusCode >= 400 && statusCode < 500) {
       request.logErrorCode = 'bad_request';
       return reply.status(statusCode).send({
@@ -565,6 +628,103 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   app.get('/api/me', { preHandler: authenticate }, async (request) => ({
     user: requireUser(request),
   }));
+
+  app.put(
+    '/api/me/avatar',
+    { preHandler: authenticate, bodyLimit: AVATAR_MAX_BYTES },
+    async (request) => {
+      const user = requireUser(request);
+      if (!avatarLimiter.consume(user.id)) {
+        request.logEvent = 'avatar.rejected';
+        throw new ApiError(429, 'rate_limited', 'too many avatar uploads');
+      }
+      const data = request.body;
+      if (!Buffer.isBuffer(data) || data.length === 0) {
+        request.logEvent = 'avatar.rejected';
+        throw new ApiError(400, 'invalid_avatar', 'avatar image body is required');
+      }
+      if (data.length > AVATAR_MAX_BYTES) {
+        request.logEvent = 'avatar.rejected';
+        throw new ApiError(413, 'avatar_too_large', `avatar must be at most ${AVATAR_MAX_BYTES} bytes`);
+      }
+      const contentType = detectAvatarType(data);
+      const declared = (request.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase();
+      if (!contentType || (declared && declared !== 'application/octet-stream' && declared !== contentType)) {
+        request.logEvent = 'avatar.rejected';
+        throw new ApiError(400, 'invalid_avatar', 'avatar must be a JPEG, PNG or WebP image');
+      }
+      const etag = `"${createHash('sha256').update(data).digest('hex')}"`;
+      const updated = await repository.setAvatar({
+        userId: user.id,
+        contentType,
+        data,
+        etag,
+        updatedAt: new Date().toISOString(),
+      });
+      if (!updated) throw new ApiError(404, 'user_not_found', 'کاربر پیدا نشد.');
+      request.currentUser = updated;
+      request.logEvent = 'avatar.updated';
+      smartLogger.info('avatar.updated', 'avatar updated', {
+        requestId: String(request.id),
+        method: request.method,
+        route: '/api/me/avatar',
+        context: { userId: user.id, contentType, byteSize: data.length, avatarVersion: updated.avatarVersion },
+      });
+      presence.updateUser(updated);
+      return {
+        user: updated,
+        avatar: {
+          hasAvatar: true,
+          avatarVersion: updated.avatarVersion,
+          contentType,
+          byteSize: data.length,
+        },
+      };
+    },
+  );
+
+  app.delete('/api/me/avatar', { preHandler: authenticate }, async (request) => {
+    const user = requireUser(request);
+    const updated = await repository.deleteAvatar(user.id);
+    if (!updated) throw new ApiError(404, 'user_not_found', 'کاربر پیدا نشد.');
+    request.currentUser = updated;
+    request.logEvent = 'avatar.deleted';
+    smartLogger.info('avatar.deleted', 'avatar deleted', {
+      requestId: String(request.id),
+      method: request.method,
+      route: '/api/me/avatar',
+      context: { userId: user.id, avatarVersion: updated.avatarVersion },
+    });
+    presence.updateUser(updated);
+    return {
+      user: updated,
+      avatar: { hasAvatar: false, avatarVersion: updated.avatarVersion },
+    };
+  });
+
+  app.get<{ Params: { id: string } }>(
+    '/api/users/:id/avatar',
+    { preHandler: authenticate },
+    async (request, reply) => {
+      requireUser(request);
+      const avatar = await repository.getAvatar(request.params.id);
+      if (!avatar) {
+        throw new ApiError(404, 'avatar_not_found', 'این کاربر عکس پروفایل ندارد.');
+      }
+      reply.header('content-type', avatar.contentType);
+      reply.header('etag', avatar.etag);
+      // Same URL across revisions: always revalidate, ETag makes it cheap.
+      // Clients may append ?v=<avatarVersion> for their own cache key.
+      reply.header('cache-control', 'private, no-cache');
+      reply.header('x-content-type-options', 'nosniff');
+      const ifNoneMatch = request.headers['if-none-match'];
+      if (ifNoneMatch && ifNoneMatch.split(',').map((value) => value.trim()).includes(avatar.etag)) {
+        return reply.status(304).send();
+      }
+      reply.header('content-length', String(avatar.byteSize));
+      return reply.send(avatar.data);
+    },
+  );
 
   app.get('/api/communities', { preHandler: authenticate }, async (request) => ({
     communities: await repository.listCommunitiesForUser(requireUser(request).id),
