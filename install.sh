@@ -181,6 +181,8 @@ install -m 0755 "$INSTALL_DIR/src/server/sohbat" /usr/local/bin/sohbat 2>/dev/nu
 # --- Start ----------------------------------------------------------------
 echo "Building and starting SohBat (first build can take a few minutes)..."
 compose up -d --build
+# Caddyfile is bind-mounted; recreate so IP/domain switches take effect.
+compose up -d --force-recreate caddy
 
 echo
 echo "SohBat is up."
