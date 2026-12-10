@@ -16,7 +16,7 @@ Version 0.1 is **alpha and local-first**. There is no official public server, bu
 
 ## What is SohBat?
 
-SohBat is a Persian RTL voice app for small gaming groups. A user creates an account, creates a community, adds a voice channel, invites teammates with a code, and joins the call.
+SohBat is a Persian RTL voice app for small gaming groups. The first registered account becomes the server admin, and only admins create communities, channels, and invite codes. Regular users join with an invite and enter the call.
 
 Voice media does not pass through the API. The API handles accounts, membership, presence, and authorization, then mints a short-lived LiveKit token. Audio flows directly between the client and the LiveKit SFU. That separation is the foundation of SohBat's low-latency design.
 
@@ -30,7 +30,7 @@ Voice media does not pass through the API. The API handles accounts, membership,
 | Communities, membership, and invite codes | Implemented |
 | Voice and text channels | Channel creation and listing implemented |
 | WebSocket presence | Implemented |
-| Admin panel | Admin overview and recent error summaries implemented |
+| Admin panel | Admin overview, user-role management, and recent error summaries implemented |
 | LiveKit voice | Web client and local LiveKit flow implemented |
 | Mute, deafen, push-to-talk, and auto mode | Implemented |
 | Microphone test and call stats | Implemented; ping, jitter, packet loss, and bitrate appear only when the browser reports them |
@@ -121,9 +121,9 @@ The API address can be saved from the sign-in screen in the app; `VITE_API_URL` 
 1. Make sure the API and LiveKit are running and the client was built with the correct API address.
 2. Open the web, desktop, or Android app.
 3. Register or log in. The first user registered in an empty database becomes admin.
-4. Create a community.
-5. Create a voice channel inside it.
-6. Create an invite code and send it to your teammates.
+4. The admin creates a community.
+5. The admin creates a voice channel inside it.
+6. The admin creates an invite code and sends it to teammates. Regular users cannot create communities, channels, or invite codes.
 7. Teammates join the community with that code.
 8. Select the voice channel and press the join-call button.
 9. Allow microphone access. Without it, the call cannot start.

@@ -64,6 +64,17 @@ const channelSchema = z.object({
   type: z.enum(['voice', 'text']),
 });
 
+const userRoleSchema = z.object({
+  role: z.enum(['user', 'admin']),
+});
+
+const publicPresenceUser = (user: User) => ({
+  id: user.id,
+  username: user.username,
+  displayName: user.displayName,
+  role: user.role,
+});
+
 class ApiError extends Error {
   constructor(
     readonly statusCode: number,
@@ -157,11 +168,14 @@ class PresenceHub {
 
     this.send(socket, {
       type: 'presence.snapshot',
-      users: Array.from(this.users.values(), (entry) => entry.user),
+      users: Array.from(this.users.values(), (entry) => publicPresenceUser(entry.user)),
       online: this.users.size,
     });
     if (isFirstSocket) {
-      this.broadcast({ type: 'presence.joined', user, online: this.users.size }, user.id);
+      this.broadcast(
+        { type: 'presence.joined', user: publicPresenceUser(user), online: this.users.size },
+        user.id,
+      );
     }
     this.onLog?.({
       event: 'websocket.connected',
@@ -207,7 +221,11 @@ class PresenceHub {
         entry.sockets.delete(socket);
         if (entry.sockets.size === 0) {
           this.users.delete(user.id);
-          this.broadcast({ type: 'presence.left', user, online: this.users.size });
+          this.broadcast({
+            type: 'presence.left',
+            user: publicPresenceUser(user),
+            online: this.users.size,
+          });
         }
       }
       this.onLog?.({
@@ -488,6 +506,14 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     }
   };
 
+  const requireAdmin = (request: FastifyRequest): User => {
+    const user = requireUser(request);
+    if (user.role !== 'admin') {
+      throw new ApiError(403, 'admin_required', 'فقط ادمین می‌تواند این کار را انجام دهد.');
+    }
+    return user;
+  };
+
   const requireMembership = async (communityId: string, userId: string) => {
     const community = await repository.findCommunityById(communityId);
     if (!community) throw new ApiError(404, 'community_not_found', 'community not found');
@@ -545,7 +571,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   }));
 
   app.post('/api/communities', { preHandler: authenticate }, async (request, reply) => {
-    const user = requireUser(request);
+    const user = requireAdmin(request);
     const input = parseBody(communitySchema, request.body);
     const community = await repository.createCommunity({
       id: randomUUID(),
@@ -571,11 +597,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     '/api/communities/:id/channels',
     { preHandler: authenticate },
     async (request, reply) => {
-      const user = requireUser(request);
-      const { role } = await requireMembership(request.params.id, user.id);
-      if (role !== 'owner') {
-        throw new ApiError(403, 'forbidden', 'only the community owner can create channels');
-      }
+      requireAdmin(request);
+      const community = await repository.findCommunityById(request.params.id);
+      if (!community) throw new ApiError(404, 'community_not_found', 'community not found');
       const input = parseBody(channelSchema, request.body);
       const channel = await repository.createChannel({
         id: randomUUID(),
@@ -596,11 +620,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     '/api/communities/:id/invites',
     { preHandler: authenticate },
     async (request, reply) => {
-      const user = requireUser(request);
-      const { role } = await requireMembership(request.params.id, user.id);
-      if (role !== 'owner') {
-        throw new ApiError(403, 'forbidden', 'only the community owner can create invites');
-      }
+      requireAdmin(request);
+      const community = await repository.findCommunityById(request.params.id);
+      if (!community) throw new ApiError(404, 'community_not_found', 'community not found');
       const code = createInviteCode();
       const now = new Date();
       const expiresAt = new Date(now.getTime() + INVITE_TTL_MS).toISOString();
@@ -669,17 +691,35 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   );
 
   app.get('/api/admin/overview', { preHandler: authenticate }, async (request) => {
-    const user = requireUser(request);
-    if (user.role !== 'admin') throw new ApiError(403, 'forbidden', 'admin role required');
+    requireAdmin(request);
     return { ...(await repository.counts()), online: presence.onlineCount };
   });
+
+  app.get('/api/admin/users', { preHandler: authenticate }, async (request) => {
+    requireAdmin(request);
+    return { users: await repository.listUsers() };
+  });
+
+  app.patch<{ Params: { id: string } }>(
+    '/api/admin/users/:id/role',
+    { preHandler: authenticate },
+    async (request) => {
+      requireAdmin(request);
+      const input = parseBody(userRoleSchema, request.body);
+      const result = await repository.setUserRole(request.params.id, input.role);
+      if (result === 'not_found') throw new ApiError(404, 'user_not_found', 'کاربر پیدا نشد.');
+      if (result === 'last_admin') {
+        throw new ApiError(409, 'last_admin', 'آخرین ادمین را نمی‌شود به کاربر عادی تبدیل کرد.');
+      }
+      return { user: result };
+    },
+  );
 
   app.get<{ Querystring: { limit?: string } }>(
     '/api/admin/errors',
     { preHandler: authenticate },
     async (request) => {
-      const user = requireUser(request);
-      if (user.role !== 'admin') throw new ApiError(403, 'forbidden', 'admin role required');
+      requireAdmin(request);
       const parsedLimit = request.query.limit === undefined ? 50 : Number(request.query.limit);
       if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
         throw new ApiError(400, 'validation_error', 'limit must be an integer between 1 and 200');

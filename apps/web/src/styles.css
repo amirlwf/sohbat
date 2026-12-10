@@ -161,6 +161,12 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 .channels-head p { color: var(--muted); margin: 0.3rem 0 0; }
 .channel-actions { display: flex; gap: 0.55rem; padding: 0.6rem 1.1rem 1rem; }
 .channel-actions .btn { flex: 1; }
+.management-note { color: var(--muted); line-height: 1.8; margin: 0; padding: 0.6rem 1.1rem 1rem; }
+.admin-badge {
+  display: inline-flex; align-items: center; min-height: 24px; padding: 0.05rem 0.5rem;
+  border: 1px solid var(--saffron); border-radius: 999px; color: var(--saffron);
+  font-size: 0.78rem; font-weight: 800; vertical-align: middle;
+}
 .channel-group { padding: 0 0.7rem 1rem; }
 .channel-group h2 { font-size: 0.88rem; color: var(--faint); margin: 0.4rem 0.4rem 0.55rem; }
 .channel-group ul, .member-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.3rem; }
@@ -292,6 +298,17 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
   padding: 1.15rem 1.3rem; min-width: 0;
 }
 .admin-panel h2 { margin: 0 0 0.8rem; font-size: 1.15rem; }
+.admin-user-list { list-style: none; margin: 0.9rem 0 0; padding: 0; display: grid; }
+.admin-user-list li {
+  display: flex; align-items: center; gap: 0.75rem; min-height: 64px;
+  padding: 0.65rem 0; border-top: 1px solid var(--line); min-width: 0;
+}
+.admin-user-list .member-meta { flex: 1; }
+.admin-user-list .btn { min-height: 44px; flex: none; }
+@media (max-width: 560px) {
+  .admin-user-list li { flex-wrap: wrap; }
+  .admin-user-list .btn { margin-inline-start: 56px; }
+}
 .log-list { list-style: none; margin: 0.9rem 0 0; padding: 0; display: grid; }
 .log-list li {
   display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem;

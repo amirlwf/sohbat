@@ -31,6 +31,7 @@ import type { MicPermissionState } from './lib/micPermission';
 import { addClientLog, clearClientLogs, clientLogsJson, installClientLogHandlers, readClientLogs } from './lib/clientLog';
 import type { ClientLogEntry } from './lib/clientLog';
 import { initials, parseInviteCode } from './lib/invite';
+import { canManageServer } from './lib/permissions';
 import { EMPTY_VOICE_STATS, extractVoiceStats, isMicEnabled } from './lib/voiceStats';
 import type { ByteSample, VoiceMode, VoiceStats } from './lib/voiceStats';
 import type { AdminErrorSummary, AdminOverview, Channel, Community, Invite, PresenceUser, User } from './types';
@@ -130,6 +131,10 @@ function Brand({ large = false }: { large?: boolean }) {
       </span>
     </span>
   );
+}
+
+function AdminBadge() {
+  return <span className="admin-badge">ادمین</span>;
 }
 
 function AppIconChoice() {
@@ -358,7 +363,12 @@ function normalizePresence(raw: unknown): PresenceUser | null {
   if (typeof id !== 'string' && typeof id !== 'number') return null;
   const username = typeof candidate.username === 'string' ? candidate.username : '';
   const displayName = typeof candidate.displayName === 'string' ? candidate.displayName : username || 'کاربر';
-  return { id: String(id), username, displayName };
+  return {
+    id: String(id),
+    username,
+    displayName,
+    role: candidate.role === 'admin' ? 'admin' : 'user',
+  };
 }
 
 export default function App() {
@@ -420,11 +430,17 @@ export default function App() {
   const community = communities.find((item) => item.id === communityId) ?? null;
   const channel = channels.find((item) => item.id === channelId) ?? null;
   const isVoice = channel?.type === 'voice';
+  const isAdmin = canManageServer(user);
 
   const members = useMemo(() => {
     if (!user) return presence;
-    if (presence.some((item) => item.id === user.id)) return presence;
-    return [{ id: user.id, username: user.username, displayName: user.displayName }, ...presence];
+    if (presence.some((item) => item.id === user.id)) {
+      return presence.map((item) => (item.id === user.id ? { ...item, role: user.role } : item));
+    }
+    return [
+      { id: user.id, username: user.username, displayName: user.displayName, role: user.role },
+      ...presence,
+    ];
   }, [presence, user]);
 
   memberNamesRef.current = new Map(members.map((member) => [member.id, member.displayName]));
@@ -1123,15 +1139,17 @@ export default function App() {
               {initials(item.name)}
             </button>
           ))}
-          <button type="button" className="rail-item rail-add" onClick={() => setModal('community')} aria-label="ساخت جمع تازه" title="ساخت جمع تازه">
-            <Icon name="plus" />
-          </button>
+          {isAdmin && (
+            <button type="button" className="rail-item rail-add" onClick={() => setModal('community')} aria-label="ساخت جمع تازه" title="ساخت جمع تازه">
+              <Icon name="plus" />
+            </button>
+          )}
           <button type="button" className="rail-item rail-add" onClick={() => setModal('join')} aria-label="پیوستن با کد دعوت" title="پیوستن با کد دعوت">
             <Icon name="ticket" />
           </button>
         </div>
         <div className="rail-foot">
-          {user.role === 'admin' && (
+          {isAdmin && (
             <button
               type="button"
               className={`rail-item${view === 'admin' ? ' is-active' : ''}`}
@@ -1161,8 +1179,16 @@ export default function App() {
         </div>
       </nav>
 
-      {view === 'admin' && user.role === 'admin' ? (
-        <AdminView onBack={() => setView('app')} onServerChanged={handleServerChanged} />
+      {view === 'admin' && isAdmin ? (
+        <AdminView
+          currentUser={user}
+          onBack={() => setView('app')}
+          onServerChanged={handleServerChanged}
+          onSelfRoleChanged={(role) => {
+            setUser((current) => (current ? { ...current, role } : current));
+            if (role !== 'admin') setView('app');
+          }}
+        />
       ) : (
         <>
           <aside className={`channels panel-mobile${mobileTab === 'channels' ? ' is-shown' : ''}`} aria-label="کانال‌ها">
@@ -1174,35 +1200,43 @@ export default function App() {
                     <p>{community.memberCount.toLocaleString('fa-IR')} عضو</p>
                   </div>
                 </header>
-                <div className="channel-actions">
-                  <button
-                    type="button"
-                    className="btn btn-soft"
-                    onClick={async () => {
-                      try {
-                        const data = await api.createInvite(community.id);
-                        setInvite(data.invite);
-                        setCopied(false);
-                        setModal('invite');
-                      } catch (err) {
-                        setError(err instanceof Error ? err.message : 'ساخت دعوت انجام نشد.');
-                      }
-                    }}
-                  >
-                    <Icon name="ticket" /> دعوت
-                  </button>
-                  <button type="button" className="btn btn-soft" onClick={() => setModal('channel')}>
-                    <Icon name="plus" /> کانال
-                  </button>
-                </div>
+                {isAdmin ? (
+                  <div className="channel-actions">
+                    <button
+                      type="button"
+                      className="btn btn-soft"
+                      onClick={async () => {
+                        try {
+                          const data = await api.createInvite(community.id);
+                          setInvite(data.invite);
+                          setCopied(false);
+                          setModal('invite');
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : 'ساخت دعوت انجام نشد.');
+                        }
+                      }}
+                    >
+                      <Icon name="ticket" /> دعوت
+                    </button>
+                    <button type="button" className="btn btn-soft" onClick={() => setModal('channel')}>
+                      <Icon name="plus" /> کانال
+                    </button>
+                  </div>
+                ) : (
+                  <p className="management-note">ساخت کانال و دعوت با ادمین است.</p>
+                )}
                 {loadingChannels ? (
                   <p className="state-text" aria-busy="true">در حال آوردن کانال‌ها...</p>
                 ) : channels.length === 0 ? (
                   <div className="empty-box">
                     <p>هنوز کانالی نیست.</p>
-                    <button type="button" className="btn btn-primary" onClick={() => setModal('channel')}>
-                      اولین کانال را بساز
-                    </button>
+                    {isAdmin ? (
+                      <button type="button" className="btn btn-primary" onClick={() => setModal('channel')}>
+                        اولین کانال را بساز
+                      </button>
+                    ) : (
+                      <p>ادمین باید اولین کانال را بسازد.</p>
+                    )}
                   </div>
                 ) : (
                   <>
@@ -1230,10 +1264,16 @@ export default function App() {
             ) : (
               <div className="empty-box">
                 <h1>جمعی نداری</h1>
-                <p>یک جمع برای رفقایت بساز یا با کد دعوت به جمعی بپیوند.</p>
-                <button type="button" className="btn btn-primary" onClick={() => setModal('community')}>
-                  ساخت جمع
-                </button>
+                <p>
+                  {isAdmin
+                    ? 'یک جمع برای رفقایت بساز یا با کد دعوت به جمعی بپیوند.'
+                    : 'ساخت جمع با ادمین است. با کد دعوت به جمعی بپیوند.'}
+                </p>
+                {isAdmin && (
+                  <button type="button" className="btn btn-primary" onClick={() => setModal('community')}>
+                    ساخت جمع
+                  </button>
+                )}
                 <button type="button" className="btn btn-soft" onClick={() => setModal('join')}>
                   پیوستن با کد دعوت
                 </button>
@@ -1242,7 +1282,9 @@ export default function App() {
             <footer className="self-bar">
               <span className="avatar">{initials(user.displayName)}</span>
               <span className="self-meta">
-                <strong>{user.displayName}</strong>
+                <strong>
+                  {user.displayName} {isAdmin && <AdminBadge />}
+                </strong>
                 <small dir="ltr">@{user.username}</small>
               </span>
               <span className={`health-dot is-${wsStatus}`} aria-hidden="true" />
@@ -1273,11 +1315,17 @@ export default function App() {
               <section className="stage-empty">
                 <Pulse />
                 <h2>صحبت از اینجا شروع می‌شود</h2>
-                <p>جمعت را بساز، رفقا را با کد دعوت بیاور و وارد کانال صدا شو.</p>
+                <p>
+                  {isAdmin
+                    ? 'جمعت را بساز، رفقا را با کد دعوت بیاور و وارد کانال صدا شو.'
+                    : 'ساخت جمع با ادمین است. با کد دعوت به جمع بپیوند و وارد کانال صدا شو.'}
+                </p>
                 <div className="row-actions">
-                  <button type="button" className="btn btn-primary" onClick={() => setModal('community')}>
-                    ساخت جمع
-                  </button>
+                  {isAdmin && (
+                    <button type="button" className="btn btn-primary" onClick={() => setModal('community')}>
+                      ساخت جمع
+                    </button>
+                  )}
                   <button type="button" className="btn btn-soft" onClick={() => setModal('join')}>
                     پیوستن با کد دعوت
                   </button>
@@ -1287,10 +1335,16 @@ export default function App() {
               <section className="stage-empty">
                 <Pulse />
                 <h2>کانالی انتخاب نشده است</h2>
-                <p>از ستون کانال‌ها یکی را انتخاب کن یا کانال تازه بساز.</p>
-                <button type="button" className="btn btn-primary" onClick={() => setModal('channel')}>
-                  ساخت کانال
-                </button>
+                <p>
+                  {isAdmin
+                    ? 'از ستون کانال‌ها یکی را انتخاب کن یا کانال تازه بساز.'
+                    : 'از ستون کانال‌ها یکی را انتخاب کن. ساخت کانال با ادمین است.'}
+                </p>
+                {isAdmin && (
+                  <button type="button" className="btn btn-primary" onClick={() => setModal('channel')}>
+                    ساخت کانال
+                  </button>
+                )}
               </section>
             ) : (
               <>
@@ -1387,7 +1441,7 @@ export default function App() {
                               <span className="tile-avatar">{initials(member.displayName)}</span>
                               <strong>
                                 {member.displayName}
-                                {isSelf ? ' (تو)' : ''}
+                                {isSelf ? ' (تو)' : ''} {member.role === 'admin' && <AdminBadge />}
                               </strong>
                               <small dir="ltr">{member.username ? `@${member.username}` : ''}</small>
                               <span className="tile-status">
@@ -1628,7 +1682,8 @@ export default function App() {
                     <span className="member-meta">
                       <strong>
                         {member.displayName}
-                        {member.id === user.id ? ' (تو)' : ''}
+                        {member.id === user.id ? ' (تو)' : ''}{' '}
+                        {member.role === 'admin' && <AdminBadge />}
                       </strong>
                       <small dir="ltr">{member.username ? `@${member.username}` : ''}</small>
                     </span>
@@ -1651,14 +1706,14 @@ export default function App() {
         <button type="button" className={mobileTab === 'members' && view === 'app' ? 'is-active' : ''} onClick={() => { setView('app'); setMobileTab('members'); }} aria-current={mobileTab === 'members' && view === 'app' ? 'true' : undefined}>
           <Icon name="users" /> اعضا
         </button>
-        {user.role === 'admin' && (
+        {isAdmin && (
           <button type="button" className={view === 'admin' ? 'is-active' : ''} onClick={() => setView('admin')} aria-current={view === 'admin' ? 'true' : undefined}>
             <Icon name="shield" /> پنل
           </button>
         )}
       </nav>
 
-      {modal === 'community' && (
+      {modal === 'community' && isAdmin && (
         <NameModal
           title="ساخت جمع تازه"
           label="نام جمع"
@@ -1676,7 +1731,7 @@ export default function App() {
           }}
         />
       )}
-      {modal === 'channel' && community && (
+      {modal === 'channel' && community && isAdmin && (
         <ChannelModal
           onClose={() => setModal(null)}
           onSubmit={async (name, type) => {
@@ -1766,7 +1821,7 @@ export default function App() {
           </div>
         </Modal>
       )}
-      {modal === 'invite' && invite && (
+      {modal === 'invite' && invite && isAdmin && (
         <Modal title="کد دعوت" onClose={() => setModal(null)}>
           <p className="modal-text">این کد را برای رفیقت بفرست تا به جمع بپیوندد.</p>
           <div className="invite-code" dir="ltr">
@@ -1935,13 +1990,20 @@ function ChannelModal({ onClose, onSubmit }: { onClose: () => void; onSubmit: (n
 }
 
 function AdminView({
+  currentUser,
   onBack,
   onServerChanged,
+  onSelfRoleChanged,
 }: {
+  currentUser: User;
   onBack: () => void;
   onServerChanged: () => void;
+  onSelfRoleChanged: (role: User['role']) => void;
 }) {
   const [data, setData] = useState<AdminOverview | null>(null);
+  const [users, setUsers] = useState<User[]>([]);
+  const [usersError, setUsersError] = useState('');
+  const [roleBusyId, setRoleBusyId] = useState<string | null>(null);
   const [serverErrors, setServerErrors] = useState<AdminErrorSummary[]>([]);
   const [localLogs, setLocalLogs] = useState<ClientLogEntry[]>(() => readClientLogs());
   const [loading, setLoading] = useState(true);
@@ -1950,11 +2012,19 @@ function AdminView({
   const load = useCallback(async () => {
     setLoading(true);
     setAdminError('');
+    setUsersError('');
     setServerErrorsError('');
     setLocalLogs(readClientLogs());
     try {
       const overview = await api.adminOverview();
       setData(overview);
+      try {
+        const result = await api.adminUsers();
+        setUsers(result.users);
+      } catch {
+        setUsers([]);
+        setUsersError('آوردن فهرست کاربران انجام نشد.');
+      }
       try {
         const errors = await api.adminErrors(50);
         setServerErrors(errors.errors);
@@ -1984,6 +2054,23 @@ function AdminView({
         { label: 'آنلاین', value: data.online, note: 'حضور فعلی از سرور' },
       ]
     : [];
+  const adminCount = users.filter((item) => item.role === 'admin').length;
+  const changeRole = async (target: User) => {
+    const nextRole: User['role'] = target.role === 'admin' ? 'user' : 'admin';
+    setRoleBusyId(target.id);
+    setUsersError('');
+    try {
+      const result = await api.setUserRole(target.id, nextRole);
+      setUsers((current) =>
+        current.map((item) => (item.id === result.user.id ? result.user : item)),
+      );
+      if (result.user.id === currentUser.id) onSelfRoleChanged(result.user.role);
+    } catch (err) {
+      setUsersError(err instanceof Error ? err.message : 'تغییر نقش انجام نشد.');
+    } finally {
+      setRoleBusyId(null);
+    }
+  };
   return (
     <main className="admin">
       <header className="stage-head">
@@ -2022,6 +2109,53 @@ function AdminView({
                 <strong>{row.value.toLocaleString('fa-IR')}</strong>
               </article>
             ))}
+          </section>
+
+          <section className="admin-panel" aria-label="مدیریت کاربران">
+            <h2>کاربران و ادمین‌ها</h2>
+            <p className="modal-text">
+              فقط ادمین می‌تواند جمع، کانال و کد دعوت بسازد. آخرین ادمین قابل تنزل نیست.
+            </p>
+            {usersError && (
+              <p className="field-error" role="alert">
+                {usersError}
+              </p>
+            )}
+            {users.length === 0 ? (
+              <p className="state-text">کاربری برای نمایش نیست.</p>
+            ) : (
+              <ul className="admin-user-list">
+                {users.map((item) => {
+                  const isLastAdmin = item.role === 'admin' && adminCount <= 1;
+                  return (
+                    <li key={item.id}>
+                      <span className="avatar">{initials(item.displayName)}</span>
+                      <span className="member-meta">
+                        <strong>
+                          {item.displayName}
+                          {item.id === currentUser.id ? ' (تو)' : ''}{' '}
+                          {item.role === 'admin' && <AdminBadge />}
+                        </strong>
+                        <small dir="ltr">@{item.username}</small>
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-soft"
+                        disabled={roleBusyId === item.id || isLastAdmin}
+                        title={isLastAdmin ? 'آخرین ادمین را نمی‌شود تنزل داد' : undefined}
+                        onClick={() => void changeRole(item)}
+                      >
+                        {roleBusyId === item.id
+                          ? 'در حال تغییر...'
+                          : item.role === 'admin'
+                            ? 'کاربر عادی شود'
+                            : 'ادمین شود'}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </section>
 
           <section className="admin-panel" aria-label="تنظیمات سرور">

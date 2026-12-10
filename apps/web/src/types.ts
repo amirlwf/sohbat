@@ -54,4 +54,5 @@ export interface PresenceUser {
   id: string;
   username: string;
   displayName: string;
+  role?: User['role'];
 }

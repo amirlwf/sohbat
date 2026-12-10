@@ -58,6 +58,11 @@ export interface Repository {
   createInvite(input: StoredInvite): Promise<void>;
   findInviteByCodeHash(codeHash: string): Promise<StoredInvite | undefined>;
   counts(): Promise<{ users: number; communities: number; channels: number }>;
+  listUsers(): Promise<User[]>;
+  setUserRole(
+    userId: string,
+    role: User['role'],
+  ): Promise<User | 'not_found' | 'last_admin'>;
 }
 
 interface UserRow {
@@ -402,5 +407,33 @@ export class SqliteRepository implements Repository {
       )
       .get() as { users: number; communities: number; channels: number };
     return row;
+  }
+
+  async listUsers(): Promise<User[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM users ORDER BY created_at ASC, username ASC')
+      .all() as UserRow[];
+    return rows.map(toUser);
+  }
+
+  async setUserRole(
+    userId: string,
+    role: User['role'],
+  ): Promise<User | 'not_found' | 'last_admin'> {
+    const update = this.db.transaction((): User | 'not_found' | 'last_admin' => {
+      const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as
+        | UserRow
+        | undefined;
+      if (!row) return 'not_found';
+      if (row.role === 'admin' && role === 'user') {
+        const admins = this.db
+          .prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin'")
+          .get() as { count: number };
+        if (admins.count <= 1) return 'last_admin';
+      }
+      this.db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, userId);
+      return { ...toUser(row), role };
+    });
+    return update();
   }
 }

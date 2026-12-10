@@ -13,13 +13,17 @@ Base URL in local development: `http://localhost:8787`
 - `POST /api/auth/login` `{ username, password }` -> `{ token, user }`
 - `GET /api/me` bearer token -> `{ user }`
 - `GET /api/communities` bearer token -> `{ communities: Community[] }`
-- `POST /api/communities` `{ name }` -> `{ community }`
+- `POST /api/communities` admin only `{ name }` -> `{ community }`
 - `GET /api/communities/:id/channels` -> `{ channels: Channel[] }`
-- `POST /api/communities/:id/channels` `{ name, type: "voice" | "text" }` -> `{ channel }`
-- `POST /api/communities/:id/invites` -> `{ invite: { code, communityId, expiresAt } }`
+- `POST /api/communities/:id/channels` admin only `{ name, type: "voice" | "text" }` -> `{ channel }`
+- `POST /api/communities/:id/invites` admin only -> `{ invite: { code, communityId, expiresAt } }`
 - `POST /api/invites/:code/join` -> `{ community }`
 - `POST /api/voice/:channelId/token` -> `{ url, token, room }`, or HTTP 503 `{ error: "voice_not_configured" }` when LiveKit env vars are absent
 - `GET /api/admin/overview` admin only -> `{ users, communities, channels, online }`
+- `GET /api/admin/users` admin only -> `{ users: User[] }`
+- `PATCH /api/admin/users/:id/role` admin only `{ role: "user" | "admin" }` -> `{ user }`; demoting the last admin returns HTTP 409 `{ error: "last_admin" }`
+
+The first registered account is admin. Regular users who try admin-only creation or user-management routes receive HTTP 403 `{ error: "admin_required" }`. Members can still join by invite and use voice channels.
 
 User: `{ id, username, displayName, role: "user" | "admin", createdAt }`
 Community: `{ id, name, ownerId, memberCount, createdAt }`
@@ -27,7 +31,7 @@ Channel: `{ id, communityId, name, type, position, createdAt }`
 
 ## Realtime
 WebSocket path: `/ws?token=<session-token>`
-Server events: `presence.snapshot`, `presence.joined`, `presence.left`, `channel.created`, `community.created`.
+Server events: `presence.snapshot`, `presence.joined`, `presence.left`, `channel.created`, `community.created`. Presence users contain only `id`, `username`, `displayName`, and `role`.
 Client may send `{ "type": "ping" }`; server replies `{ "type": "pong", "at": ISO }`.
 
 ## Voice decision

@@ -176,6 +176,83 @@ test('phase 1 account, community, invite, authorization, voice boundary and admi
     });
     assert.equal(overview.statusCode, 200, overview.body);
     assert.deepEqual(overview.json(), { users: 2, communities: 1, channels: 2, online: 0 });
+
+    for (const attempt of [
+      {
+        method: 'POST' as const,
+        url: '/api/communities',
+        payload: { name: 'جمع کاربر عادی' },
+      },
+      {
+        method: 'POST' as const,
+        url: `/api/communities/${community.id}/channels`,
+        payload: { name: 'کانال کاربر عادی', type: 'voice' },
+      },
+      {
+        method: 'POST' as const,
+        url: `/api/communities/${community.id}/invites`,
+      },
+      { method: 'GET' as const, url: '/api/admin/users' },
+      {
+        method: 'PATCH' as const,
+        url: `/api/admin/users/${member.user.id}/role`,
+        payload: { role: 'admin' },
+      },
+    ]) {
+      const denied = await app.inject({ ...attempt, headers: auth(member.token) });
+      assert.equal(denied.statusCode, 403, denied.body);
+      assert.equal(denied.json().error, 'admin_required');
+    }
+
+    const users = await app.inject({
+      method: 'GET',
+      url: '/api/admin/users',
+      headers: auth(ownerToken),
+    });
+    assert.equal(users.statusCode, 200, users.body);
+    assert.deepEqual(
+      users.json().users.map((item: any) => [item.username, item.role]),
+      [
+        ['owner', 'admin'],
+        ['member', 'user'],
+      ],
+    );
+    assert.ok(!users.body.includes('passwordHash'));
+
+    const lastAdmin = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/users/${owner.user.id}/role`,
+      headers: auth(ownerToken),
+      payload: { role: 'user' },
+    });
+    assert.equal(lastAdmin.statusCode, 409, lastAdmin.body);
+    assert.equal(lastAdmin.json().error, 'last_admin');
+
+    const promoted = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/users/${member.user.id}/role`,
+      headers: auth(ownerToken),
+      payload: { role: 'admin' },
+    });
+    assert.equal(promoted.statusCode, 200, promoted.body);
+    assert.equal(promoted.json().user.role, 'admin');
+
+    const promotedChannel = await app.inject({
+      method: 'POST',
+      url: `/api/communities/${community.id}/channels`,
+      headers: auth(member.token),
+      payload: { name: 'کانال ادمین دوم', type: 'voice' },
+    });
+    assert.equal(promotedChannel.statusCode, 201, promotedChannel.body);
+
+    const demoted = await app.inject({
+      method: 'PATCH',
+      url: `/api/admin/users/${member.user.id}/role`,
+      headers: auth(ownerToken),
+      payload: { role: 'user' },
+    });
+    assert.equal(demoted.statusCode, 200, demoted.body);
+    assert.equal(demoted.json().user.role, 'user');
   } finally {
     await app.close();
   }
@@ -218,6 +295,8 @@ test('websocket presence snapshot and ping/pong', async () => {
     const snapshot = messages.find((message) => message.type === 'presence.snapshot');
     assert.equal(snapshot.online, 1);
     assert.equal(snapshot.users[0].id, user.id);
+    assert.equal(snapshot.users[0].role, 'admin');
+    assert.equal(snapshot.users[0].createdAt, undefined);
 
     socket.send(JSON.stringify({ type: 'ping' }));
     await waitFor(() => messages.some((message) => message.type === 'pong'));

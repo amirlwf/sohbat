@@ -82,6 +82,8 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 }
 
 function messageFor(code: string, status: number): string {
+  if (code === 'admin_required') return 'فقط ادمین می‌تواند این کار را انجام دهد.';
+  if (code === 'last_admin') return 'آخرین ادمین را نمی‌شود به کاربر عادی تبدیل کرد.';
   if (code === 'voice_not_configured') return 'سرور صدا هنوز پیکربندی نشده است.';
   if (status === 401) return 'نام کاربری یا رمز عبور درست نیست، یا نشستت تمام شده است.';
   if (status === 403) return 'برای این کار دسترسی نداری.';
@@ -122,6 +124,12 @@ export const api = {
       method: 'POST',
     }),
   adminOverview: () => request<AdminOverview>('/api/admin/overview'),
+  adminUsers: () => request<{ users: User[] }>('/api/admin/users'),
+  setUserRole: (userId: string, role: User['role']) =>
+    request<{ user: User }>(`/api/admin/users/${encodeURIComponent(userId)}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    }),
   adminErrors: (limit = 50) =>
     request<{ errors: AdminErrorSummary[]; generatedAt: string }>(`/api/admin/errors?limit=${limit}`),
 };
