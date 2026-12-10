@@ -2,7 +2,7 @@
 
 [English](README.en.md) | **فارسی**
 
-<img src="assets/brand/sohbat-logo-main.svg" alt="SohBat" width="260">
+<img src="assets/brand/sohbat-app-icon.png" alt="SohBat" width="260">
 
 # صحبت (SohBat) 0.1
 
