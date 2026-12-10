@@ -34,18 +34,21 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "oneClick": false,
-      "shortcutName": "SohBat"
+      "shortcutName": "SohBat",
+      "artifactName": "SohBat-0.1-setup.${ext}"
     },
     "productName": "SohBat",
     "win": {
-      "artifactName": "SohBat-0.1-${target}.${ext}",
       "icon": "build/icon.png",
       "target": [
         "nsis",
         "portable"
       ]
     },
-    "executableName": "SohBat"
+    "executableName": "SohBat",
+    "portable": {
+      "artifactName": "SohBat-0.1-portable.${ext}"
+    }
   },
   "description": "SohBat 0.1 desktop app (Electron shell around the SohBat web client)",
   "devDependencies": {
