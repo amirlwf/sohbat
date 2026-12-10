@@ -48,7 +48,7 @@ jobs:
         run: |
           npm run dist:win *>&1 | Tee-Object build.log
           if ($LASTEXITCODE -ne 0) {
-            Get-Content build.log -Tail 40 | ForEach-Object { Write-Host "::error::$_" }
+            Get-Content build.log | Select-String -Pattern 'error|Error|failed|Failed|⨯|Cannot|not found' | Select-Object -Last 8 | ForEach-Object { Write-Host "::error::$_" }
             exit $LASTEXITCODE
           }
 
