@@ -2,7 +2,7 @@
 
 **English** | [فارسی](README.md)
 
-<img src="assets/brand/sohbat-app-icon.png" alt="SohBat" width="260">
+<img src="assets/brand/sohbat-logo-lockup.png" alt="SohBat" width="520">
 
 # SohBat 0.1
 

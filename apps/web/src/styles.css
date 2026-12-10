@@ -72,14 +72,14 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 .brand { display: flex; align-items: center; gap: 0.6rem; font-weight: 800; }
 .brand-large { font-size: 1.6rem; }
 .brand-mark { display: inline-flex; align-items: center; gap: 0.55rem; min-width: 0; }
-.brand-mark img { width: 44px; height: auto; max-height: 34px; object-fit: contain; flex: none; }
-.brand-mark.is-large img { width: 92px; max-height: 64px; }
+.brand-mark img { width: 40px; height: 40px; object-fit: cover; flex: none; border-radius: 10px; }
+.brand-mark.is-large img { width: 72px; height: 72px; border-radius: 16px; }
 .brand-name { display: grid; line-height: 1.25; font-weight: 800; }
 .brand-name small { color: var(--faint); font-size: 0.68rem; font-weight: 600; text-align: start; }
 .brand-mark.is-large .brand-name { font-size: 1.7rem; }
 .rail .brand { flex-direction: column; }
 .rail .brand-mark { flex-direction: column; gap: 0.2rem; text-align: center; }
-.rail .brand-mark img { width: 46px; max-height: 34px; }
+.rail .brand-mark img { width: 44px; height: 44px; }
 .rail .brand-name { justify-items: center; font-size: 0.92rem; }
 .rail .brand-name small { text-align: center; }
 .server-field { display: grid; gap: 0.55rem; }
@@ -90,6 +90,24 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 .auth-server { border-top: 1px solid var(--line); margin-top: 1.2rem; padding-top: 1rem; display: grid; gap: 0.7rem; }
 .version-line { color: var(--faint); margin: 0; font-size: 0.85rem; text-align: end; }
 .settings-stack { display: grid; gap: 1.1rem; }
+.icon-choice { display: grid; grid-template-columns: 1fr 1fr; gap: 0.7rem; margin-top: 0.7rem; }
+.icon-choice button {
+  min-height: 44px; display: grid; justify-items: center; gap: 0.35rem;
+  padding: 0.8rem; border-radius: 14px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--bone); font-weight: 700;
+}
+.icon-choice button:hover { border-color: var(--muted); }
+.icon-choice button.is-active { border-color: var(--saffron); box-shadow: inset 0 0 0 1px var(--saffron); }
+.icon-choice img { width: 64px; height: 64px; object-fit: cover; border-radius: 14px; }
+.icon-choice small { color: var(--saffron); font-weight: 700; }
+.mic-banner {
+  display: flex; align-items: center; gap: 0.8rem; flex-wrap: wrap;
+  border: 1px solid var(--saffron); border-radius: 14px;
+  padding: 0.8rem 1rem; margin-bottom: 1rem; background: var(--panel);
+}
+.mic-banner > div { flex: 1 1 220px; min-width: 0; }
+.mic-banner p { color: var(--muted); margin: 0.2rem 0 0; line-height: 1.8; }
+.mic-banner .btn { min-height: 44px; }
 .log-actions { display: grid; gap: 0.6rem; margin-top: 0.7rem; }
 .auth-intro h1 { font-size: clamp(2rem, 5.2vw, 3.6rem); line-height: 1.35; margin: 1.4rem 0 0.8rem; max-width: 12ch; }
 .auth-intro p { color: var(--muted); font-size: 1.08rem; line-height: 2; max-width: 46ch; }
@@ -323,7 +341,7 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
   .rail::-webkit-scrollbar { display: none; }
   .rail .brand { flex-direction: row; gap: 0.35rem; flex: none; }
   .rail .brand-mark { flex-direction: row; gap: 0.4rem; text-align: start; }
-  .rail .brand-mark img { width: 40px; max-height: 30px; }
+  .rail .brand-mark img { width: 38px; height: 38px; }
   .rail .brand-name { justify-items: start; }
   .rail .brand-name small { text-align: start; }
   .admin-panel { padding: 1rem; }

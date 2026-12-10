@@ -13,6 +13,15 @@ const PTT_EVENT = 'sohbat:push-to-talk';
 contextBridge.exposeInMainWorld('sohbatDesktop', {
   platform: process.platform,
   version: '0.1',
+  setAppIcon(variant) {
+    return ipcRenderer.invoke('sohbat:set-app-icon', variant === 'dark' ? 'dark' : 'light');
+  },
+  setCallActive(active) {
+    return ipcRenderer.invoke('sohbat:set-call-active', Boolean(active));
+  },
+  openMicSettings() {
+    return ipcRenderer.invoke('sohbat:open-mic-settings');
+  },
   onPushToTalk(callback) {
     if (typeof callback !== 'function') return () => {};
     const listener = () => {

@@ -10,8 +10,24 @@ import type {
   TrackPublishOptions,
 } from 'livekit-client';
 import { ApiError, api, getApiUrl, setApiUrl, tokenStore, wsUrl } from './api';
-import logoMain from './assets/sohbat-logo-main.png';
-import { hasAndroidCallService, startBackgroundCall, stopBackgroundCall, subscribeDesktopPushToTalk } from './lib/bridges';
+import iconDark from './assets/sohbat-icon-dark.png';
+import iconLight from './assets/sohbat-icon-light.png';
+import { applyFavicon, getStoredAppIcon, storeAppIcon } from './lib/appIcon';
+import type { AppIconVariant } from './lib/appIcon';
+import {
+  checkNativeMicPermission,
+  hasAndroidCallService,
+  hasNativeMicSettings,
+  isBackgroundCallRunning,
+  openMicSettings,
+  requestNativeMicPermission,
+  setNativeAppIcon,
+  startBackgroundCall,
+  stopBackgroundCall,
+  subscribeDesktopPushToTalk,
+} from './lib/bridges';
+import { queryMicPermission, requestMicPermission, watchMicPermission } from './lib/micPermission';
+import type { MicPermissionState } from './lib/micPermission';
 import { addClientLog, clearClientLogs, clientLogsJson, installClientLogHandlers, readClientLogs } from './lib/clientLog';
 import type { ClientLogEntry } from './lib/clientLog';
 import { initials, parseInviteCode } from './lib/invite';
@@ -84,15 +100,64 @@ function Pulse({ level = 0, speaking = false }: { level?: number; speaking?: boo
   );
 }
 
+const APP_ICON_EVENT = 'sohbat:app-icon';
+const APP_ICON_SRC: Record<AppIconVariant, string> = { light: iconLight, dark: iconDark };
+
+function useAppIcon(): [AppIconVariant, (variant: AppIconVariant) => void] {
+  const [variant, setVariant] = useState<AppIconVariant>(() => getStoredAppIcon());
+  useEffect(() => {
+    const listener = (event: Event) => setVariant((event as CustomEvent<AppIconVariant>).detail);
+    window.addEventListener(APP_ICON_EVENT, listener);
+    return () => window.removeEventListener(APP_ICON_EVENT, listener);
+  }, []);
+  const choose = useCallback((next: AppIconVariant) => {
+    storeAppIcon(next);
+    applyFavicon(APP_ICON_SRC[next]);
+    void setNativeAppIcon(next);
+    window.dispatchEvent(new CustomEvent<AppIconVariant>(APP_ICON_EVENT, { detail: next }));
+  }, []);
+  return [variant, choose];
+}
+
 function Brand({ large = false }: { large?: boolean }) {
+  const [iconVariant] = useAppIcon();
   return (
     <span className={`brand-mark${large ? ' is-large' : ''}`}>
-      <img src={logoMain} alt="" aria-hidden="true" />
+      <img src={APP_ICON_SRC[iconVariant]} alt="" aria-hidden="true" width={512} height={512} />
       <span className="brand-name">
         صحبت
         <small dir="ltr">SohBat {APP_VERSION}</small>
       </span>
     </span>
+  );
+}
+
+function AppIconChoice() {
+  const [variant, choose] = useAppIcon();
+  const options: { value: AppIconVariant; label: string }[] = [
+    { value: 'light', label: 'روشن' },
+    { value: 'dark', label: 'تیره' },
+  ];
+  return (
+    <div>
+      <strong>آیکون برنامه</strong>
+      <p className="modal-text">آیکونی که بیرون اپ، روی صفحه اصلی گوشی یا سینی سیستم می‌بینی.</p>
+      <div className="icon-choice" role="group" aria-label="انتخاب آیکون برنامه">
+        {options.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            className={variant === option.value ? 'is-active' : ''}
+            onClick={() => choose(option.value)}
+            aria-pressed={variant === option.value}
+          >
+            <img src={APP_ICON_SRC[option.value]} alt="" aria-hidden="true" width={512} height={512} />
+            <span>{option.label}</span>
+            {variant === option.value && <small>انتخاب شده</small>}
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -327,6 +392,10 @@ export default function App() {
   const [voiceParticipants, setVoiceParticipants] = useState<VoiceParticipantView[]>([]);
   const [voiceStats, setVoiceStats] = useState<VoiceStats>(EMPTY_VOICE_STATS);
   const [audioBlocked, setAudioBlocked] = useState(false);
+  const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
+  const [micPromptOpen, setMicPromptOpen] = useState(false);
+  const [micPromptDismissed, setMicPromptDismissed] = useState(false);
+  const [backgroundWarning, setBackgroundWarning] = useState('');
 
   const communityRef = useRef<string | null>(null);
   communityRef.current = communityId;
@@ -385,7 +454,83 @@ export default function App() {
 
   useEffect(() => {
     installClientLogHandlers();
+    const variant = getStoredAppIcon();
+    applyFavicon(APP_ICON_SRC[variant]);
+    void setNativeAppIcon(variant);
   }, []);
+
+  const refreshMicPermission = useCallback(async (): Promise<MicPermissionState> => {
+    const native = await checkNativeMicPermission();
+    const state = native ?? (await queryMicPermission());
+    setMicPermission(state);
+    if (state === 'granted') setMicPromptOpen(false);
+    return state;
+  }, []);
+
+  const askMicPermission = useCallback(async (): Promise<MicPermissionState> => {
+    const native = await requestNativeMicPermission();
+    const state = native === 'granted' ? 'granted' : await requestMicPermission();
+    setMicPermission(state);
+    if (state === 'granted') {
+      setMicPromptOpen(false);
+      setMicError('');
+    }
+    return state;
+  }, []);
+
+  // On entering the app, explain the microphone need first, then let the
+  // user trigger the real OS/browser permission request from that message.
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    void refreshMicPermission().then((state) => {
+      if (!cancelled && state !== 'granted' && state !== 'unsupported') setMicPromptOpen(true);
+    });
+    let unwatch: (() => void) | undefined;
+    void watchMicPermission((state) => {
+      setMicPermission(state);
+      if (state === 'granted') setMicPromptOpen(false);
+    }).then((fn) => {
+      unwatch = fn;
+    });
+    const recheck = () => {
+      if (document.visibilityState === 'visible') void refreshMicPermission();
+    };
+    document.addEventListener('visibilitychange', recheck);
+    window.addEventListener('focus', recheck);
+    return () => {
+      cancelled = true;
+      unwatch?.();
+      document.removeEventListener('visibilitychange', recheck);
+      window.removeEventListener('focus', recheck);
+    };
+  }, [user, refreshMicPermission]);
+
+  // Leaving the app must not drop the call: re-assert the Android
+  // foreground service / desktop suspension blocker when hidden, and
+  // verify it on return so failures are visible instead of silent.
+  useEffect(() => {
+    if (!inVoice) return;
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        void startBackgroundCall().then((ok) => {
+          if (hasAndroidCallService() && !ok) {
+            setBackgroundWarning('سرویس پس‌زمینه اندروید فعال نیست؛ تماس ممکن است با خروج از اپ قطع شود.');
+          }
+        });
+      } else {
+        void isBackgroundCallRunning().then((running) => {
+          if (running === false) {
+            setBackgroundWarning('سرویس پس‌زمینه اندروید فعال نیست؛ تماس ممکن است با خروج از اپ قطع شود.');
+          } else if (running === true) {
+            setBackgroundWarning('');
+          }
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [inVoice]);
 
   useEffect(() => {
     // Desktop global shortcut sends one press signal with no payload.
@@ -651,6 +796,20 @@ export default function App() {
 
   async function connectVoice() {
     if (!channel || !isVoice) return;
+    if (micPermission !== 'granted') {
+      const state = await askMicPermission();
+      if (state !== 'granted') {
+        setVoiceConnection('error');
+        setVoiceError(
+          state === 'unsupported'
+            ? 'میکروفونی پیدا نشد یا مرورگر دسترسی به آن را پشتیبانی نمی‌کند.'
+            : 'اجازه میکروفون داده نشده است. برای تماس صوتی باید اجازه میکروفون را فعال کنی.',
+        );
+        setMicPromptDismissed(false);
+        setMicPromptOpen(true);
+        return;
+      }
+    }
     if (roomRef.current && voiceChannelRef.current === channel.id) return;
     if (roomRef.current) await disconnectVoice();
     const generation = ++voiceGenerationRef.current;
@@ -677,6 +836,15 @@ export default function App() {
         return;
       }
       if (!isMicEnabled(controlsRef.current)) await localTrack.mute();
+      setMicPermission('granted');
+      // Start background protection before connecting, so leaving the app
+      // mid-connect does not kill the call.
+      const backgroundStartedEarly = await startBackgroundCall();
+      if (hasAndroidCallService() && !backgroundStartedEarly && !isStale()) {
+        setBackgroundWarning('سرویس پس‌زمینه اندروید شروع نشد؛ تماس ممکن است با خروج از اپ قطع شود.');
+      } else {
+        setBackgroundWarning('');
+      }
 
       room = new Room({
         // Adaptive stream and dynacast manage video layers. This is an
@@ -795,7 +963,7 @@ export default function App() {
       snapshotParticipants(activeRoom);
       const backgroundStarted = await startBackgroundCall();
       if (hasAndroidCallService() && !backgroundStarted && !isStale()) {
-        setVoiceError('تماس وصل است، ولی سرویس پس‌زمینه اندروید شروع نشد. اجازه میکروفون و اعلان را بررسی کن.');
+        setBackgroundWarning('تماس وصل است، ولی سرویس پس‌زمینه اندروید شروع نشد. اجازه میکروفون و اعلان را بررسی کن.');
       }
       await applyMicState();
       try {
@@ -847,6 +1015,7 @@ export default function App() {
   async function startMic() {
     setMicError('');
     if (!navigator.mediaDevices?.getUserMedia) {
+      setMicPermission('unsupported');
       setMicError('مرورگرت دسترسی به میکروفون را پشتیبانی نمی‌کند.');
       return;
     }
@@ -879,8 +1048,10 @@ export default function App() {
       };
       tick();
       setMicOn(true);
+      setMicPermission('granted');
     } catch {
-      setMicError('اجازه میکروفون داده نشد. از تنظیمات مرورگر اجازه را فعال کن و دوباره تلاش کن.');
+      setMicPermission('denied');
+      setMicError('اجازه میکروفون داده نشد. از تنظیمات اجازه را فعال کن و دوباره تلاش کن.');
     }
   }
 
@@ -1135,6 +1306,56 @@ export default function App() {
                     {wsStatus === 'online' ? 'حضور آنلاین وصل است' : wsStatus === 'connecting' ? 'در حال وصل شدن...' : 'حضور آنلاین قطع است'}
                   </div>
                 </header>
+
+                {micPermission !== 'granted' && (
+                  <div className="mic-banner" role="alert">
+                    <Icon name="micOff" />
+                    <div>
+                      <strong>
+                        {micPermission === 'denied'
+                          ? 'اجازه میکروفون رد شده است'
+                          : micPermission === 'unsupported'
+                            ? 'میکروفون در دسترس نیست'
+                            : 'اجازه میکروفون هنوز داده نشده است'}
+                      </strong>
+                      <p>
+                        {micPermission === 'unsupported'
+                          ? 'میکروفون را وصل کن یا از مرورگر و دستگاهی استفاده کن که دسترسی میکروفون دارد.'
+                          : 'برای تماس صوتی باید اجازه میکروفون فعال باشد.'}
+                      </p>
+                    </div>
+                    {micPermission !== 'unsupported' && (
+                      <button type="button" className="btn btn-primary" onClick={() => void askMicPermission()}>
+                        تلاش دوباره
+                      </button>
+                    )}
+                    {micPermission === 'denied' && hasNativeMicSettings() && (
+                      <button type="button" className="btn btn-soft" onClick={() => void openMicSettings()}>
+                        تنظیمات
+                      </button>
+                    )}
+                  </div>
+                )}
+                {backgroundWarning && (
+                  <div className="mic-banner" role="alert">
+                    <Icon name="volume" />
+                    <div>
+                      <strong>پس‌زمینه تماس فعال نیست</strong>
+                      <p>{backgroundWarning}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() =>
+                        void startBackgroundCall().then((ok) => {
+                          if (ok) setBackgroundWarning('');
+                        })
+                      }
+                    >
+                      فعال کردن
+                    </button>
+                  </div>
+                )}
 
                 {isVoice ? (
                   <section className="tiles" aria-label="افراد حاضر">
@@ -1489,10 +1710,51 @@ export default function App() {
           }}
         />
       )}
+      {micPromptOpen && !micPromptDismissed && micPermission !== 'granted' && (
+        <Modal
+          title="دسترسی میکروفون"
+          onClose={() => {
+            setMicPromptOpen(false);
+            setMicPromptDismissed(true);
+          }}
+        >
+          <div className="settings-stack">
+            <p className="modal-text">
+              برای تماس صوتی در صحبت به دسترسی میکروفون نیاز است. بدون این اجازه، بقیه صدایت را نمی‌شنوند.
+              {micPermission === 'denied'
+                ? ' الان اجازه میکروفون رد شده است؛ از تنظیمات برنامه یا مرورگر آن را فعال کن و بعد دوباره تلاش کن.'
+                : ' با زدن دکمه زیر، درخواست اجازه میکروفون نمایش داده می‌شود.'}
+            </p>
+            <button
+              type="button"
+              className="btn btn-primary btn-block"
+              onClick={() => void askMicPermission()}
+            >
+              <Icon name="mic" /> اجازه میکروفون
+            </button>
+            {micPermission === 'denied' && hasNativeMicSettings() && (
+              <button type="button" className="btn btn-soft btn-block" onClick={() => void openMicSettings()}>
+                رفتن به تنظیمات
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-soft btn-block"
+              onClick={() => {
+                setMicPromptOpen(false);
+                setMicPromptDismissed(true);
+              }}
+            >
+              فعلاً نه
+            </button>
+          </div>
+        </Modal>
+      )}
       {modal === 'settings' && (
         <Modal title="تنظیمات صحبت" onClose={() => setModal(null)}>
           <div className="settings-stack">
             <Brand />
+            <AppIconChoice />
             <ServerAddressField onChanged={handleServerChanged} />
             <div>
               <strong>لاگ هوشمند این دستگاه</strong>

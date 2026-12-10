@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, nativeImage, globalShortcut, session, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, globalShortcut, ipcMain, powerSaveBlocker, session, shell } = require('electron');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -34,6 +34,39 @@ app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 
 let mainWindow = null;
 let tray = null;
+let appIconVariant = 'light';
+
+function appIconPath(variant = appIconVariant) {
+  return path.join(__dirname, 'assets', variant === 'dark' ? 'icon-dark.png' : 'icon.png');
+}
+
+function loadAppIconVariant() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'app-icon.json'), 'utf8'));
+    if (saved.variant === 'dark' || saved.variant === 'light') appIconVariant = saved.variant;
+  } catch {
+    appIconVariant = 'light';
+  }
+  return appIconVariant;
+}
+
+function applyAppIcon(variant) {
+  appIconVariant = variant === 'dark' ? 'dark' : 'light';
+  try {
+    fs.writeFileSync(
+      path.join(app.getPath('userData'), 'app-icon.json'),
+      JSON.stringify({ variant: appIconVariant }),
+    );
+  } catch (err) {
+    log.warn('appIcon.persistFailed', { error: String(err) });
+  }
+  const image = nativeImage.createFromPath(appIconPath());
+  if (!image.isEmpty()) {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setIcon(image);
+    if (tray && !tray.isDestroyed()) tray.setImage(image.resize({ width: 32, height: 32 }));
+  }
+  return appIconVariant;
+}
 let isQuitting = false;
 let staticServer = null;
 let appUrl = null;
@@ -106,7 +139,7 @@ function createWindow() {
     show: false,
     backgroundColor: '#171310',
     title: `SohBat ${DISPLAY_VERSION}`,
-    icon: path.join(__dirname, 'assets', 'icon.png'),
+    icon: appIconPath(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -148,7 +181,7 @@ function createWindow() {
 }
 
 function createTray() {
-  const iconPath = path.join(__dirname, 'assets', 'icon.png');
+  const iconPath = appIconPath();
   let image = nativeImage.createFromPath(iconPath);
   if (!image.isEmpty()) image = image.resize({ width: 32, height: 32 });
   tray = new Tray(image);
@@ -200,10 +233,38 @@ if (!gotLock) {
   app.on('second-instance', showWindow);
 
   app.whenReady().then(async () => {
+    loadAppIconVariant();
+    ipcMain.handle('sohbat:set-app-icon', (_event, variant) => applyAppIcon(variant));
+    let callBlockerId = null;
+    ipcMain.handle('sohbat:set-call-active', (_event, active) => {
+      // Keep the app (and its WebRTC call) from being suspended while the
+      // window sits in the tray during a voice call.
+      if (active && callBlockerId === null) {
+        callBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+      } else if (!active && callBlockerId !== null) {
+        if (powerSaveBlocker.isStarted(callBlockerId)) powerSaveBlocker.stop(callBlockerId);
+        callBlockerId = null;
+      }
+      return Boolean(active);
+    });
+    ipcMain.handle('sohbat:open-mic-settings', async () => {
+      const url =
+        process.platform === 'win32'
+          ? 'ms-settings:privacy-microphone'
+          : process.platform === 'darwin'
+            ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
+            : null;
+      if (!url) return false;
+      await shell.openExternal(url);
+      return true;
+    });
     // Allow microphone (media) only for our own local origin.
     session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
       const url = webContents.getURL();
       callback(permission === 'media' && url.startsWith('http://127.0.0.1:'));
+    });
+    session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+      return permission === 'media' && requestingOrigin.startsWith('http://127.0.0.1:');
     });
 
     appUrl = await startStaticServer();

@@ -1,8 +1,12 @@
 package ir.sohbat.app;
 
 import android.Manifest;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.provider.Settings;
 import android.os.Build;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSArray;
@@ -97,6 +101,57 @@ public class SohBatCallServicePlugin extends Plugin {
         JSObject result = new JSObject();
         result.put("running", CallForegroundService.isRunning());
         call.resolve(result);
+    }
+
+    /**
+     * Switches the launcher icon between the light (default) and dark
+     * activity-alias. The target alias is enabled first so the app never
+     * momentarily has no launcher entry. Some launchers refresh the icon
+     * only after a short delay or a launcher restart.
+     */
+    @PluginMethod
+    public void setAppIcon(PluginCall call) {
+        String variant = call.getString("variant", "light");
+        boolean dark = "dark".equals(variant);
+        try {
+            Context context = getContext();
+            PackageManager pm = context.getPackageManager();
+            String pkg = context.getPackageName();
+            ComponentName light = new ComponentName(pkg, pkg + ".MainActivityLight");
+            ComponentName darkAlias = new ComponentName(pkg, pkg + ".MainActivityDark");
+            ComponentName enable = dark ? darkAlias : light;
+            ComponentName disable = dark ? light : darkAlias;
+            pm.setComponentEnabledSetting(
+                    enable,
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP);
+            pm.setComponentEnabledSetting(
+                    disable,
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP);
+            JSObject result = new JSObject();
+            result.put("variant", dark ? "dark" : "light");
+            call.resolve(result);
+        } catch (Exception e) {
+            SohBatLog.error(getContext(), "call-plugin", "setAppIcon failed", e);
+            call.reject("Could not change the app icon", e);
+        }
+    }
+
+    @PluginMethod
+    public void openAppSettings(PluginCall call) {
+        try {
+            Context context = getContext();
+            Intent intent = new Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", context.getPackageName(), null));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+            call.resolve();
+        } catch (Exception e) {
+            SohBatLog.error(getContext(), "call-plugin", "openAppSettings failed", e);
+            call.reject("Could not open app settings", e);
+        }
     }
 
     @PluginMethod
