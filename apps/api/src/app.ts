@@ -70,6 +70,12 @@ const userRoleSchema = z.object({
   role: z.enum(['user', 'admin']),
 });
 
+/** One chat message: trimmed, non-empty, bounded so a paste cannot flood. */
+export const MESSAGE_MAX_CHARS = 2000;
+const messageSchema = z.object({
+  body: z.string().trim().min(1).max(MESSAGE_MAX_CHARS),
+});
+
 const publicPresenceUser = (user: User) => ({
   id: user.id,
   username: user.username,
@@ -342,6 +348,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     options.config.authRateLimitWindowMs,
   );
   const avatarLimiter = new FixedWindowRateLimiter(30, 60 * 60 * 1000);
+  // Chat is lively but not a flood channel: 30 messages a minute per user.
+  const messageLimiter = new FixedWindowRateLimiter(30, 60 * 1000);
 
   const app = Fastify({
     logger: false,
@@ -814,6 +822,94 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       const community = await repository.findCommunityById(invite.communityId);
       if (!community) throw new ApiError(404, 'community_not_found', 'community not found');
       return { community };
+    },
+  );
+
+  /**
+   * Text-channel chat. Access is membership of the channel's community;
+   * a server admin may also read and write (they manage every community,
+   * including ones they never joined). The message body is never logged.
+   */
+  const requireTextChannelAccess = async (channelId: string, user: User) => {
+    const channel = await repository.findChannelById(channelId);
+    if (!channel) throw new ApiError(404, 'channel_not_found', 'channel not found');
+    if (channel.type !== 'text') {
+      throw new ApiError(400, 'not_text_channel', 'channel is not a text channel');
+    }
+    if (user.role !== 'admin') {
+      await requireMembership(channel.communityId, user.id);
+    }
+    return channel;
+  };
+
+  const parseSeqCursor = (value: string | undefined, name: string): number | undefined => {
+    if (value === undefined) return undefined;
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      throw new ApiError(400, 'validation_error', `${name} must be a non-negative integer`);
+    }
+    return parsed;
+  };
+
+  app.get<{
+    Params: { channelId: string };
+    Querystring: { limit?: string; before?: string; after?: string };
+  }>(
+    '/api/channels/:channelId/messages',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = requireUser(request);
+      const channel = await requireTextChannelAccess(request.params.channelId, user);
+      const parsedLimit = request.query.limit === undefined ? 50 : Number(request.query.limit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+        throw new ApiError(400, 'validation_error', 'limit must be an integer between 1 and 100');
+      }
+      const beforeSeq = parseSeqCursor(request.query.before, 'before');
+      const afterSeq = parseSeqCursor(request.query.after, 'after');
+      if (beforeSeq !== undefined && afterSeq !== undefined) {
+        throw new ApiError(400, 'validation_error', 'use either before or after, not both');
+      }
+      const messages = await repository.listMessages(channel.id, {
+        limit: parsedLimit,
+        beforeSeq,
+        afterSeq,
+      });
+      return { messages };
+    },
+  );
+
+  app.post<{ Params: { channelId: string } }>(
+    '/api/channels/:channelId/messages',
+    { preHandler: authenticate },
+    async (request, reply) => {
+      const user = requireUser(request);
+      const channel = await requireTextChannelAccess(request.params.channelId, user);
+      const input = parseBody(messageSchema, request.body);
+      if (!messageLimiter.consume(user.id)) {
+        request.logEvent = 'message.rejected';
+        throw new ApiError(429, 'rate_limited', 'پیام‌های زیادی پشت سر هم فرستادی؛ کمی صبر کن.');
+      }
+      const message = await repository.createMessage({
+        id: randomUUID(),
+        channelId: channel.id,
+        authorId: user.id,
+        body: input.body,
+        createdAt: new Date().toISOString(),
+      });
+      request.logEvent = 'message.created';
+      smartLogger.info('message.created', 'chat message created', {
+        requestId: String(request.id),
+        method: request.method,
+        route: '/api/channels/:channelId/messages',
+        // Length only: message text never enters the log.
+        context: { userId: user.id, channelId: channel.id, chars: input.body.length },
+      });
+      const memberIds = await repository.listMemberIds(channel.communityId);
+      presence.broadcastToUsers([...memberIds, user.id], {
+        type: 'message.created',
+        message,
+      });
+      return reply.status(201).send({ message });
     },
   );
 

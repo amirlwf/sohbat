@@ -48,6 +48,25 @@ export interface Channel {
   createdAt: string;
 }
 
+export interface ChatMessageAuthor {
+  id: string;
+  username: string;
+  displayName: string;
+  hasAvatar: boolean;
+  avatarVersion: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  /** Monotonic per-server sequence; the pagination/polling cursor. */
+  seq: number;
+  channelId: string;
+  communityId: string;
+  author: ChatMessageAuthor;
+  body: string;
+  createdAt: string;
+}
+
 export interface Invite {
   code: string;
   communityId: string;

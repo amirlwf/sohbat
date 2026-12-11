@@ -5,6 +5,7 @@ import type {
   AvatarContentType,
   Channel,
   ChannelType,
+  ChatMessage,
   Community,
   MembershipRole,
   StoredAvatar,
@@ -57,6 +58,22 @@ export interface Repository {
     createdAt: string;
   }): Promise<Channel>;
   findChannelById(id: string): Promise<Channel | undefined>;
+  createMessage(input: {
+    id: string;
+    channelId: string;
+    authorId: string;
+    body: string;
+    createdAt: string;
+  }): Promise<ChatMessage>;
+  /**
+   * Messages of one channel in ascending seq order. With `afterSeq` only
+   * newer messages (polling), with `beforeSeq` the page just older than
+   * the cursor, otherwise the latest page.
+   */
+  listMessages(
+    channelId: string,
+    options: { limit: number; beforeSeq?: number; afterSeq?: number },
+  ): Promise<ChatMessage[]>;
   createInvite(input: StoredInvite): Promise<void>;
   findInviteByCodeHash(codeHash: string): Promise<StoredInvite | undefined>;
   counts(): Promise<{ users: number; communities: number; channels: number }>;
@@ -126,6 +143,20 @@ interface ChannelRow {
   created_at: string;
 }
 
+interface MessageRow {
+  seq: number;
+  id: string;
+  channel_id: string;
+  community_id: string;
+  body: string;
+  created_at: string;
+  author_id: string;
+  author_username: string;
+  author_display_name: string;
+  author_avatar_version: number;
+  author_has_avatar: number;
+}
+
 interface InviteRow {
   id: string;
   community_id: string;
@@ -160,6 +191,33 @@ const toChannel = (row: ChannelRow): Channel => ({
   position: row.position,
   createdAt: row.created_at,
 });
+
+const toMessage = (row: MessageRow): ChatMessage => ({
+  id: row.id,
+  seq: row.seq,
+  channelId: row.channel_id,
+  communityId: row.community_id,
+  author: {
+    id: row.author_id,
+    username: row.author_username,
+    displayName: row.author_display_name,
+    hasAvatar: row.author_has_avatar === 1,
+    avatarVersion: row.author_avatar_version ?? 0,
+  },
+  body: row.body,
+  createdAt: row.created_at,
+});
+
+/** Message reads join the author so clients never need a second lookup. */
+const MESSAGE_SELECT = `SELECT messages.seq, messages.id, messages.channel_id,
+  channels.community_id, messages.body, messages.created_at,
+  users.id AS author_id, users.username AS author_username,
+  users.display_name AS author_display_name,
+  users.avatar_version AS author_avatar_version,
+  EXISTS(SELECT 1 FROM avatars WHERE avatars.user_id = users.id) AS author_has_avatar
+  FROM messages
+  JOIN channels ON channels.id = messages.channel_id
+  JOIN users ON users.id = messages.author_id`;
 
 export class SqliteRepository implements Repository {
   private readonly db: Database.Database;
@@ -245,6 +303,20 @@ export class SqliteRepository implements Repository {
         version INTEGER NOT NULL,
         updated_at TEXT NOT NULL
       );
+    `);
+    // Additive migration: text-channel chat. CREATE IF NOT EXISTS keeps
+    // existing databases (and their data) untouched on upgrade.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS messages_channel_seq_idx
+        ON messages(channel_id, seq);
     `);
     // Additive migration for databases created before avatars existed.
     const userColumns = this.db.pragma('table_info(users)') as Array<{ name: string }>;
@@ -428,6 +500,55 @@ export class SqliteRepository implements Repository {
       | ChannelRow
       | undefined;
     return row ? toChannel(row) : undefined;
+  }
+
+  async createMessage(input: Parameters<Repository['createMessage']>[0]): Promise<ChatMessage> {
+    const info = this.db
+      .prepare(
+        `INSERT INTO messages (id, channel_id, author_id, body, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(input.id, input.channelId, input.authorId, input.body, input.createdAt);
+    const row = this.db
+      .prepare(`${MESSAGE_SELECT} WHERE messages.seq = ?`)
+      .get(Number(info.lastInsertRowid)) as MessageRow;
+    return toMessage(row);
+  }
+
+  async listMessages(
+    channelId: string,
+    options: { limit: number; beforeSeq?: number; afterSeq?: number },
+  ): Promise<ChatMessage[]> {
+    if (options.afterSeq !== undefined) {
+      const rows = this.db
+        .prepare(
+          `${MESSAGE_SELECT}
+           WHERE messages.channel_id = ? AND messages.seq > ?
+           ORDER BY messages.seq ASC LIMIT ?`,
+        )
+        .all(channelId, options.afterSeq, options.limit) as MessageRow[];
+      return rows.map(toMessage);
+    }
+    // Latest page (or the page before the cursor): read newest-first with
+    // the limit, then flip back to chronological order for the client.
+    const rows = (
+      options.beforeSeq !== undefined
+        ? this.db
+            .prepare(
+              `${MESSAGE_SELECT}
+               WHERE messages.channel_id = ? AND messages.seq < ?
+               ORDER BY messages.seq DESC LIMIT ?`,
+            )
+            .all(channelId, options.beforeSeq, options.limit)
+        : this.db
+            .prepare(
+              `${MESSAGE_SELECT}
+               WHERE messages.channel_id = ?
+               ORDER BY messages.seq DESC LIMIT ?`,
+            )
+            .all(channelId, options.limit)
+    ) as MessageRow[];
+    return rows.reverse().map(toMessage);
   }
 
   async createInvite(input: StoredInvite): Promise<void> {

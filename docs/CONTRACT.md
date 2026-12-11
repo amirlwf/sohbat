@@ -21,6 +21,8 @@ Base URL in local development: `http://localhost:8787`
 - `POST /api/communities/:id/channels` admin only `{ name, type: "voice" | "text" }` -> `{ channel }`
 - `POST /api/communities/:id/invites` admin only -> `{ invite: { code, communityId, expiresAt } }`
 - `POST /api/invites/:code/join` -> `{ community }`
+- `GET /api/channels/:channelId/messages?limit=50&before=<seq>|after=<seq>` -> `{ messages: ChatMessage[] }` chronological; text channels only, community members and server admins only. No cursor = latest page, `after` = newer than cursor (polling), `before` = older page. `limit` 1..100.
+- `POST /api/channels/:channelId/messages` `{ body }` -> `201 { message }`; body trimmed, 1..2000 chars, rate limited to 30/minute/user. Voice channel -> HTTP 400 `{ error: "not_text_channel" }`, non-member -> HTTP 403. Message text is never logged.
 - `POST /api/voice/:channelId/token` -> `{ url, token, room }`, or HTTP 503 `{ error: "voice_not_configured" }` when LiveKit env vars are absent
 - `GET /api/admin/overview` admin only -> `{ users, communities, channels, online }`
 - `GET /api/admin/users` admin only -> `{ users: User[] }`
@@ -33,10 +35,11 @@ User: `{ id, username, displayName, role: "user" | "admin", createdAt, hasAvatar
 Avatar rules: a user can only change or delete their own avatar; any logged-in user may fetch another user's avatar for display. The image is compressed in the app before upload and stored on the server the user selected, as a BLOB in the same SQLite database (so database backups include avatars and there is no filesystem path to traverse). The server validates magic bytes and basic trailer/size sanity, not just the declared `Content-Type`. `avatarVersion` starts at 0 and increments on every upload and on deletion.
 Community: `{ id, name, ownerId, memberCount, createdAt }`
 Channel: `{ id, communityId, name, type, position, createdAt }`
+ChatMessage: `{ id, seq, channelId, communityId, author: { id, username, displayName, hasAvatar, avatarVersion }, body, createdAt }` where `seq` is the monotonic pagination/polling cursor.
 
 ## Realtime
 WebSocket path: `/ws?token=<session-token>`
-Server events: `presence.snapshot`, `presence.joined`, `presence.left`, `presence.updated`, `channel.created`, `community.created`. Presence users contain only `id`, `username`, `displayName`, `role`, `hasAvatar`, and `avatarVersion`. `presence.updated` is broadcast when a user's avatar changes or is deleted.
+Server events: `presence.snapshot`, `presence.joined`, `presence.left`, `presence.updated`, `channel.created`, `community.created`, `message.created` (sent only to online members of the message's community, plus the author). Presence users contain only `id`, `username`, `displayName`, `role`, `hasAvatar`, and `avatarVersion`. `presence.updated` is broadcast when a user's avatar changes or is deleted.
 Client may send `{ "type": "ping" }`; server replies `{ "type": "pong", "at": ISO }`.
 
 ## Voice decision
