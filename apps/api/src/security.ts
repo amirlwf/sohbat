@@ -51,6 +51,7 @@ export function mintLiveKitToken(
   user: User,
   room: string,
   ttlSeconds = 10 * 60,
+  canPublish = true,
 ): string {
   const now = Math.floor(Date.now() / 1000);
   const header = base64UrlJson({ alg: 'HS256', typ: 'JWT' });
@@ -63,7 +64,9 @@ export function mintLiveKitToken(
     video: {
       room,
       roomJoin: true,
-      canPublish: true,
+      // Listen-only members get a token that cannot publish audio at
+      // all; the grant is enforced by LiveKit, not by hiding a button.
+      canPublish,
       canSubscribe: true,
       canPublishData: false,
     },

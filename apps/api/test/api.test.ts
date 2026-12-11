@@ -201,7 +201,9 @@ test('phase 1 account, community, invite, authorization, voice boundary and admi
     ]) {
       const denied = await app.inject({ ...attempt, headers: auth(member.token) });
       assert.equal(denied.statusCode, 403, denied.body);
-      assert.equal(denied.json().error, 'admin_required');
+      // Channel/invite creation is now permission-based, so a member
+      // without the grant gets permission_denied; the rest stay admin-only.
+      assert.ok(['admin_required', 'permission_denied'].includes(denied.json().error), denied.body);
     }
 
     const users = await app.inject({

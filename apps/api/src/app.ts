@@ -18,7 +18,8 @@ import {
   verifyMissingUserPassword,
   verifyPassword,
 } from './security.js';
-import type { AvatarContentType, User } from './types.js';
+import type { AvatarContentType, MemberPermissions, User } from './types.js';
+import { ALL_PERMISSIONS } from './types.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -68,6 +69,22 @@ const channelSchema = z.object({
 
 const userRoleSchema = z.object({
   role: z.enum(['user', 'admin']),
+});
+
+const renameCommunitySchema = communitySchema;
+const renameChannelSchema = z.object({ name: z.string().trim().min(1).max(64) });
+const displayNameSchema = z.object({ displayName: z.string().trim().min(1).max(64) });
+const passwordChangeSchema = z.object({
+  currentPassword: z.string().min(1).max(128),
+  newPassword: z.string().min(8).max(128),
+});
+const permissionsSchema = z.object({
+  sendMessages: z.boolean(),
+  joinVoice: z.boolean(),
+  speak: z.boolean(),
+  createInvites: z.boolean(),
+  deleteOthersMessages: z.boolean(),
+  manageChannels: z.boolean(),
 });
 
 /** One chat message: trimmed, non-empty, bounded so a paste cannot flood. */
@@ -350,6 +367,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   const avatarLimiter = new FixedWindowRateLimiter(30, 60 * 60 * 1000);
   // Chat is lively but not a flood channel: 30 messages a minute per user.
   const messageLimiter = new FixedWindowRateLimiter(30, 60 * 1000);
+  // Management actions are deliberate clicks, not a flood channel.
+  const managementLimiter = new FixedWindowRateLimiter(60, 60 * 1000);
+  const passwordLimiter = new FixedWindowRateLimiter(10, 15 * 60 * 1000);
 
   const app = Fastify({
     logger: false,
@@ -593,6 +613,43 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     return { community, role };
   };
 
+  const consumeManagement = (request: FastifyRequest): User => {
+    const user = requireUser(request);
+    if (!managementLimiter.consume(user.id)) {
+      throw new ApiError(429, 'rate_limited', 'درخواست‌های زیادی پشت سر هم آمد؛ کمی صبر کن.');
+    }
+    return user;
+  };
+
+  /** Server admin always has every permission and cannot be limited. */
+  const permissionsOf = async (
+    communityId: string, user: User,
+  ): Promise<MemberPermissions | undefined> =>
+    user.role === 'admin'
+      ? ALL_PERMISSIONS
+      : repository.getPermissions(communityId, user.id);
+
+  const requirePermission = async (
+    communityId: string, user: User, key: keyof MemberPermissions, message: string,
+  ): Promise<MemberPermissions> => {
+    const permissions = await permissionsOf(communityId, user);
+    if (!permissions) throw new ApiError(403, 'forbidden', 'عضو این جمع نیستی.');
+    if (!permissions[key]) throw new ApiError(403, 'permission_denied', message);
+    return permissions;
+  };
+
+  const logManagement = (
+    request: FastifyRequest, event: string, context: Record<string, unknown>,
+  ): void => {
+    request.logEvent = event;
+    smartLogger.info(event, event, {
+      requestId: String(request.id),
+      method: request.method,
+      route: routeTemplate(request),
+      context,
+    });
+  };
+
   app.get('/health', async () => ({ ok: true, service: 'sohbat-api', version: VERSION }));
 
   app.post('/api/auth/register', async (request, reply) => {
@@ -636,6 +693,38 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   app.get('/api/me', { preHandler: authenticate }, async (request) => ({
     user: requireUser(request),
   }));
+
+  app.patch('/api/me', { preHandler: authenticate }, async (request) => {
+    const user = consumeManagement(request);
+    const input = parseBody(displayNameSchema, request.body);
+    const updated = await repository.updateDisplayName(user.id, input.displayName);
+    if (!updated) throw new ApiError(404, 'user_not_found', 'کاربر پیدا نشد.');
+    request.currentUser = updated;
+    logManagement(request, 'profile.updated', { userId: user.id });
+    presence.updateUser(updated);
+    return { user: updated };
+  });
+
+  app.post('/api/me/password', { preHandler: authenticate }, async (request) => {
+    const user = requireUser(request);
+    if (!passwordLimiter.consume(user.id)) {
+      throw new ApiError(429, 'rate_limited', 'تلاش‌های زیادی برای تغییر رمز آمد؛ کمی صبر کن.');
+    }
+    const input = parseBody(passwordChangeSchema, request.body);
+    const stored = await repository.findStoredUserById(user.id);
+    if (!stored || !(await verifyPassword(stored.passwordHash, input.currentPassword))) {
+      request.logEvent = 'password.change_failed';
+      throw new ApiError(401, 'invalid_credentials', 'رمز فعلی اشتباه است.');
+    }
+    const token = (request.headers.authorization ?? '').slice('Bearer '.length).trim();
+    const changed = await repository.changePassword(
+      user.id, await hashPassword(input.newPassword), hashToken(token),
+    );
+    if (!changed) throw new ApiError(404, 'user_not_found', 'کاربر پیدا نشد.');
+    // Neither password ever enters the log; only the fact of the change.
+    logManagement(request, 'password.changed', { userId: user.id });
+    return { ok: true };
+  });
 
   app.put(
     '/api/me/avatar',
@@ -751,12 +840,183 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     return reply.status(201).send({ community });
   });
 
+  app.patch<{ Params: { id: string } }>(
+    '/api/communities/:id',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = requireAdmin(request);
+      consumeManagement(request);
+      const input = parseBody(renameCommunitySchema, request.body);
+      const community = await repository.renameCommunity(request.params.id, input.name);
+      if (!community) throw new ApiError(404, 'community_not_found', 'جمع پیدا نشد.');
+      logManagement(request, 'community.renamed', { userId: user.id, communityId: community.id });
+      presence.broadcastToUsers(await repository.listMemberIds(community.id), {
+        type: 'community.updated', community,
+      });
+      return { community: { ...community, myPermissions: ALL_PERMISSIONS } };
+    },
+  );
+
+  app.delete<{ Params: { id: string } }>(
+    '/api/communities/:id',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = requireAdmin(request);
+      consumeManagement(request);
+      const community = await repository.findCommunityById(request.params.id);
+      if (!community) throw new ApiError(404, 'community_not_found', 'جمع پیدا نشد.');
+      const memberIds = await repository.listMemberIds(community.id);
+      const channels = await repository.listChannels(community.id);
+      const deleted = await repository.deleteCommunity(community.id);
+      if (!deleted) throw new ApiError(404, 'community_not_found', 'جمع پیدا نشد.');
+      logManagement(request, 'community.deleted', {
+        userId: user.id, communityId: community.id, channels: channels.length,
+      });
+      presence.broadcastToUsers(memberIds, {
+        type: 'community.deleted',
+        communityId: community.id,
+        channelIds: channels.map((channel) => channel.id),
+      });
+      return { ok: true };
+    },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/api/communities/:id/members',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = requireUser(request);
+      const community = await repository.findCommunityById(request.params.id);
+      if (!community) throw new ApiError(404, 'community_not_found', 'جمع پیدا نشد.');
+      if (user.role !== 'admin') {
+        await requireMembership(community.id, user.id);
+      }
+      const members = await repository.listMembers(community.id);
+      // Ordinary members see the roster and their own permissions; only
+      // the admin gets everyone's permission switches.
+      return {
+        members: user.role === 'admin'
+          ? members
+          : members.map((member) => member.user.id === user.id
+              ? member
+              : { ...member, permissions: undefined }),
+        myPermissions: await permissionsOf(community.id, user),
+      };
+    },
+  );
+
+  app.patch<{ Params: { id: string; userId: string } }>(
+    '/api/communities/:id/members/:userId/permissions',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = requireAdmin(request);
+      consumeManagement(request);
+      const input = parseBody(permissionsSchema, request.body);
+      const result = await repository.setPermissions(
+        request.params.id, request.params.userId, input,
+      );
+      if (result === 'not_member') {
+        throw new ApiError(404, 'member_not_found', 'این کاربر عضو این جمع نیست.');
+      }
+      if (result === 'admin_protected') {
+        throw new ApiError(403, 'admin_protected', 'مجوزهای ادمین سرور قابل محدود کردن نیست.');
+      }
+      logManagement(request, 'member.permissions_changed', {
+        userId: user.id, communityId: request.params.id, targetUserId: request.params.userId,
+      });
+      presence.broadcastToUsers([request.params.userId], {
+        type: 'member.permissions_changed',
+        communityId: request.params.id,
+        permissions: input,
+      });
+      return { permissions: input };
+    },
+  );
+
+  app.delete<{ Params: { id: string; userId: string } }>(
+    '/api/communities/:id/members/:userId',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = requireAdmin(request);
+      consumeManagement(request);
+      const community = await repository.findCommunityById(request.params.id);
+      if (!community) throw new ApiError(404, 'community_not_found', 'جمع پیدا نشد.');
+      const result = await repository.removeMember(community.id, request.params.userId);
+      if (result === 'not_member') {
+        throw new ApiError(404, 'member_not_found', 'این کاربر عضو این جمع نیست.');
+      }
+      if (result === 'admin_protected') {
+        throw new ApiError(403, 'admin_protected', 'ادمین سرور از جمع حذف نمی‌شود.');
+      }
+      logManagement(request, 'member.removed', {
+        userId: user.id, communityId: community.id, targetUserId: request.params.userId,
+      });
+      presence.broadcastToUsers([request.params.userId], {
+        type: 'member.removed', communityId: community.id,
+      });
+      return { ok: true };
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/communities/:id/leave',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = consumeManagement(request);
+      const community = await repository.findCommunityById(request.params.id);
+      if (!community) throw new ApiError(404, 'community_not_found', 'جمع پیدا نشد.');
+      const result = await repository.leaveCommunity(community.id, user.id);
+      if (result === 'not_member') {
+        throw new ApiError(403, 'forbidden', 'عضو این جمع نیستی.');
+      }
+      if (result === 'last_member') {
+        throw new ApiError(
+          409, 'last_member',
+          user.role === 'admin'
+            ? 'تو تنها عضو این جمع هستی؛ برای بستنش خود جمع را حذف کن.'
+            : 'تو تنها عضو این جمع هستی و نمی‌توانی ترکش کنی.',
+        );
+      }
+      logManagement(request, 'member.left', { userId: user.id, communityId: community.id });
+      return { ok: true };
+    },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/api/communities/:id/invites',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = requireAdmin(request);
+      const community = await repository.findCommunityById(request.params.id);
+      if (!community) throw new ApiError(404, 'community_not_found', 'جمع پیدا نشد.');
+      return { invites: await repository.listInvites(community.id, new Date().toISOString()) };
+    },
+  );
+
+  app.delete<{ Params: { id: string; inviteId: string } }>(
+    '/api/communities/:id/invites/:inviteId',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = requireAdmin(request);
+      consumeManagement(request);
+      const deleted = await repository.deleteInvite(request.params.id, request.params.inviteId);
+      if (!deleted) throw new ApiError(404, 'invite_not_found', 'دعوت پیدا نشد.');
+      logManagement(request, 'invite.revoked', {
+        userId: user.id, communityId: request.params.id, inviteId: request.params.inviteId,
+      });
+      return { ok: true };
+    },
+  );
+
   app.get<{ Params: { id: string } }>(
     '/api/communities/:id/channels',
     { preHandler: authenticate },
     async (request) => {
       const user = requireUser(request);
-      await requireMembership(request.params.id, user.id);
+      if (user.role !== 'admin') await requireMembership(request.params.id, user.id);
+      else if (!(await repository.findCommunityById(request.params.id))) {
+        throw new ApiError(404, 'community_not_found', 'جمع پیدا نشد.');
+      }
       return { channels: await repository.listChannels(request.params.id) };
     },
   );
@@ -765,9 +1025,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     '/api/communities/:id/channels',
     { preHandler: authenticate },
     async (request, reply) => {
-      requireAdmin(request);
+      const user = consumeManagement(request);
       const community = await repository.findCommunityById(request.params.id);
       if (!community) throw new ApiError(404, 'community_not_found', 'community not found');
+      await requirePermission(
+        community.id, user, 'manageChannels', 'مجوز مدیریت کانال‌ها را نداری.',
+      );
       const input = parseBody(channelSchema, request.body);
       const channel = await repository.createChannel({
         id: randomUUID(),
@@ -784,13 +1047,64 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     },
   );
 
+  app.patch<{ Params: { channelId: string } }>(
+    '/api/channels/:channelId',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = consumeManagement(request);
+      const existing = await repository.findChannelById(request.params.channelId);
+      if (!existing) throw new ApiError(404, 'channel_not_found', 'کانال پیدا نشد.');
+      await requirePermission(
+        existing.communityId, user, 'manageChannels', 'مجوز مدیریت کانال‌ها را نداری.',
+      );
+      const input = parseBody(renameChannelSchema, request.body);
+      const channel = await repository.renameChannel(existing.id, input.name);
+      if (!channel) throw new ApiError(404, 'channel_not_found', 'کانال پیدا نشد.');
+      logManagement(request, 'channel.renamed', {
+        userId: user.id, communityId: channel.communityId, channelId: channel.id,
+      });
+      presence.broadcastToUsers(await repository.listMemberIds(channel.communityId), {
+        type: 'channel.updated', channel,
+      });
+      return { channel };
+    },
+  );
+
+  app.delete<{ Params: { channelId: string } }>(
+    '/api/channels/:channelId',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = consumeManagement(request);
+      const existing = await repository.findChannelById(request.params.channelId);
+      if (!existing) throw new ApiError(404, 'channel_not_found', 'کانال پیدا نشد.');
+      await requirePermission(
+        existing.communityId, user, 'manageChannels', 'مجوز مدیریت کانال‌ها را نداری.',
+      );
+      const memberIds = await repository.listMemberIds(existing.communityId);
+      const deleted = await repository.deleteChannel(existing.id);
+      if (!deleted) throw new ApiError(404, 'channel_not_found', 'کانال پیدا نشد.');
+      logManagement(request, 'channel.deleted', {
+        userId: user.id, communityId: existing.communityId, channelId: existing.id,
+      });
+      presence.broadcastToUsers(memberIds, {
+        type: 'channel.deleted',
+        channelId: existing.id,
+        communityId: existing.communityId,
+      });
+      return { ok: true };
+    },
+  );
+
   app.post<{ Params: { id: string } }>(
     '/api/communities/:id/invites',
     { preHandler: authenticate },
     async (request, reply) => {
-      requireAdmin(request);
+      const user = consumeManagement(request);
       const community = await repository.findCommunityById(request.params.id);
       if (!community) throw new ApiError(404, 'community_not_found', 'community not found');
+      await requirePermission(
+        community.id, user, 'createInvites', 'مجوز ساخت دعوت را نداری.',
+      );
       const code = createInviteCode();
       const now = new Date();
       const expiresAt = new Date(now.getTime() + INVITE_TTL_MS).toISOString();
@@ -821,7 +1135,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       await repository.addMember(invite.communityId, user.id, 'member', new Date().toISOString());
       const community = await repository.findCommunityById(invite.communityId);
       if (!community) throw new ApiError(404, 'community_not_found', 'community not found');
-      return { community };
+      return {
+        community: {
+          ...community,
+          myPermissions: await permissionsOf(community.id, user),
+        },
+      };
     },
   );
 
@@ -884,6 +1203,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     async (request, reply) => {
       const user = requireUser(request);
       const channel = await requireTextChannelAccess(request.params.channelId, user);
+      await requirePermission(
+        channel.communityId, user, 'sendMessages', 'مجوز ارسال پیام در این جمع را نداری.',
+      );
       const input = parseBody(messageSchema, request.body);
       if (!messageLimiter.consume(user.id)) {
         request.logEvent = 'message.rejected';
@@ -913,6 +1235,64 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     },
   );
 
+  app.patch<{ Params: { channelId: string; messageId: string } }>(
+    '/api/channels/:channelId/messages/:messageId',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = consumeManagement(request);
+      const channel = await requireTextChannelAccess(request.params.channelId, user);
+      const existing = await repository.findMessageById(request.params.messageId);
+      if (!existing || existing.channelId !== channel.id) {
+        throw new ApiError(404, 'message_not_found', 'پیام پیدا نشد.');
+      }
+      // Only the author edits, not even the admin: editing someone else's
+      // words under their name is never a moderation action.
+      if (existing.author.id !== user.id) {
+        throw new ApiError(403, 'forbidden', 'فقط پیام خودت را می‌توانی ویرایش کنی.');
+      }
+      const input = parseBody(messageSchema, request.body);
+      const message = await repository.updateMessage(
+        existing.id, input.body, new Date().toISOString(),
+      );
+      if (!message) throw new ApiError(404, 'message_not_found', 'پیام پیدا نشد.');
+      logManagement(request, 'message.edited', {
+        userId: user.id, channelId: channel.id, chars: input.body.length,
+      });
+      presence.broadcastToUsers(await repository.listMemberIds(channel.communityId), {
+        type: 'message.updated', message,
+      });
+      return { message };
+    },
+  );
+
+  app.delete<{ Params: { channelId: string; messageId: string } }>(
+    '/api/channels/:channelId/messages/:messageId',
+    { preHandler: authenticate },
+    async (request) => {
+      const user = consumeManagement(request);
+      const channel = await requireTextChannelAccess(request.params.channelId, user);
+      const existing = await repository.findMessageById(request.params.messageId);
+      if (!existing || existing.channelId !== channel.id) {
+        throw new ApiError(404, 'message_not_found', 'پیام پیدا نشد.');
+      }
+      if (existing.author.id !== user.id) {
+        await requirePermission(
+          channel.communityId, user, 'deleteOthersMessages',
+          'مجوز حذف پیام دیگران را نداری.',
+        );
+      }
+      const deleted = await repository.deleteMessage(existing.id);
+      if (!deleted) throw new ApiError(404, 'message_not_found', 'پیام پیدا نشد.');
+      logManagement(request, 'message.deleted', {
+        userId: user.id, channelId: channel.id, own: existing.author.id === user.id,
+      });
+      presence.broadcastToUsers(await repository.listMemberIds(channel.communityId), {
+        type: 'message.deleted', channelId: channel.id, messageId: existing.id,
+      });
+      return { ok: true };
+    },
+  );
+
   app.post<{ Params: { channelId: string } }>(
     '/api/voice/:channelId/token',
     { preHandler: authenticate },
@@ -923,7 +1303,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       if (channel.type !== 'voice') {
         throw new ApiError(400, 'not_voice_channel', 'channel is not a voice channel');
       }
-      await requireMembership(channel.communityId, user.id);
+      const permissions = await requirePermission(
+        channel.communityId, user, 'joinVoice', 'مجوز ورود به کانال صوتی را نداری.',
+      );
       if (!options.config.livekit) {
         request.logErrorCode = 'voice_not_configured';
         request.logEvent = 'voice.not_configured';
@@ -935,8 +1317,11 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       try {
         return {
           url: options.config.livekit.url,
-          token: mintLiveKitToken(options.config.livekit, user, room),
+          token: mintLiveKitToken(
+            options.config.livekit, user, room, 10 * 60, permissions.speak,
+          ),
           room,
+          canSpeak: permissions.speak,
         };
       } catch (error) {
         request.logEvent = 'voice.token_failed';

@@ -7,12 +7,16 @@ import type {
   ChannelType,
   ChatMessage,
   Community,
+  CommunityMember,
+  InviteStatus,
+  MemberPermissions,
   MembershipRole,
   StoredAvatar,
   StoredInvite,
   StoredUser,
   User,
 } from './types.js';
+import { ALL_PERMISSIONS } from './types.js';
 
 /**
  * Persistence boundary for phase 1.
@@ -46,6 +50,29 @@ export interface Repository {
   }): Promise<Community>;
   listCommunitiesForUser(userId: string): Promise<Community[]>;
   findCommunityById(id: string): Promise<Community | undefined>;
+  renameCommunity(id: string, name: string): Promise<Community | undefined>;
+  /** Transactional: messages, channels, invites, memberships, community. */
+  deleteCommunity(id: string): Promise<boolean>;
+  listMembers(communityId: string): Promise<CommunityMember[]>;
+  getPermissions(communityId: string, userId: string): Promise<MemberPermissions | undefined>;
+  setPermissions(
+    communityId: string,
+    userId: string,
+    permissions: MemberPermissions,
+  ): Promise<'updated' | 'not_member' | 'admin_protected'>;
+  removeMember(
+    communityId: string,
+    userId: string,
+  ): Promise<'removed' | 'not_member' | 'admin_protected'>;
+  /**
+   * Leave a community. Ownership passes to the earliest remaining member.
+   * The last member cannot leave (delete the community instead), so a
+   * community never ends up ownerless.
+   */
+  leaveCommunity(
+    communityId: string,
+    userId: string,
+  ): Promise<'left' | 'not_member' | 'last_member'>;
   getMembershipRole(communityId: string, userId: string): Promise<MembershipRole | undefined>;
   listMemberIds(communityId: string): Promise<string[]>;
   addMember(communityId: string, userId: string, role: MembershipRole, createdAt: string): Promise<void>;
@@ -58,6 +85,9 @@ export interface Repository {
     createdAt: string;
   }): Promise<Channel>;
   findChannelById(id: string): Promise<Channel | undefined>;
+  renameChannel(id: string, name: string): Promise<Channel | undefined>;
+  /** Transactional: the channel and all of its messages. */
+  deleteChannel(id: string): Promise<boolean>;
   createMessage(input: {
     id: string;
     channelId: string;
@@ -74,7 +104,16 @@ export interface Repository {
     channelId: string,
     options: { limit: number; beforeSeq?: number; afterSeq?: number },
   ): Promise<ChatMessage[]>;
+  findMessageById(id: string): Promise<ChatMessage | undefined>;
+  updateMessage(id: string, body: string, editedAt: string): Promise<ChatMessage | undefined>;
+  deleteMessage(id: string): Promise<boolean>;
   createInvite(input: StoredInvite): Promise<void>;
+  listInvites(communityId: string, nowIso: string): Promise<InviteStatus[]>;
+  deleteInvite(communityId: string, inviteId: string): Promise<boolean>;
+  updateDisplayName(userId: string, displayName: string): Promise<User | undefined>;
+  /** New password hash; every other session is revoked, current stays. */
+  changePassword(userId: string, passwordHash: string, keepTokenHash: string): Promise<boolean>;
+  findStoredUserById(id: string): Promise<StoredUser | undefined>;
   findInviteByCodeHash(codeHash: string): Promise<StoredInvite | undefined>;
   counts(): Promise<{ users: number; communities: number; channels: number }>;
   listUsers(): Promise<User[]>;
@@ -150,6 +189,7 @@ interface MessageRow {
   community_id: string;
   body: string;
   created_at: string;
+  edited_at: string | null;
   author_id: string;
   author_username: string;
   author_display_name: string;
@@ -206,11 +246,34 @@ const toMessage = (row: MessageRow): ChatMessage => ({
   },
   body: row.body,
   createdAt: row.created_at,
+  editedAt: row.edited_at ?? null,
+});
+
+interface PermissionRow {
+  can_send_messages: number;
+  can_join_voice: number;
+  can_speak: number;
+  can_create_invites: number;
+  can_delete_others_messages: number;
+  can_manage_channels: number;
+}
+
+const PERMISSION_COLUMNS = `memberships.can_send_messages, memberships.can_join_voice,
+  memberships.can_speak, memberships.can_create_invites,
+  memberships.can_delete_others_messages, memberships.can_manage_channels`;
+
+const toPermissions = (row: PermissionRow): MemberPermissions => ({
+  sendMessages: row.can_send_messages === 1,
+  joinVoice: row.can_join_voice === 1,
+  speak: row.can_speak === 1,
+  createInvites: row.can_create_invites === 1,
+  deleteOthersMessages: row.can_delete_others_messages === 1,
+  manageChannels: row.can_manage_channels === 1,
 });
 
 /** Message reads join the author so clients never need a second lookup. */
 const MESSAGE_SELECT = `SELECT messages.seq, messages.id, messages.channel_id,
-  channels.community_id, messages.body, messages.created_at,
+  channels.community_id, messages.body, messages.created_at, messages.edited_at,
   users.id AS author_id, users.username AS author_username,
   users.display_name AS author_display_name,
   users.avatar_version AS author_avatar_version,
@@ -318,6 +381,26 @@ export class SqliteRepository implements Repository {
       CREATE INDEX IF NOT EXISTS messages_channel_seq_idx
         ON messages(channel_id, seq);
     `);
+    // Additive migration: per-member permissions on the membership row.
+    // Defaults match the old behaviour for ordinary members.
+    const membershipColumns = this.db.pragma('table_info(memberships)') as Array<{ name: string }>;
+    const permissionColumns: Array<[string, number]> = [
+      ['can_send_messages', 1], ['can_join_voice', 1], ['can_speak', 1],
+      ['can_create_invites', 0], ['can_delete_others_messages', 0],
+      ['can_manage_channels', 0],
+    ];
+    for (const [column, fallback] of permissionColumns) {
+      if (!membershipColumns.some((c) => c.name === column)) {
+        this.db.exec(
+          `ALTER TABLE memberships ADD COLUMN ${column} INTEGER NOT NULL DEFAULT ${fallback}`,
+        );
+      }
+    }
+    // Additive migration: edited chat messages.
+    const messageColumns = this.db.pragma('table_info(messages)') as Array<{ name: string }>;
+    if (!messageColumns.some((column) => column.name === 'edited_at')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN edited_at TEXT');
+    }
     // Additive migration for databases created before avatars existed.
     const userColumns = this.db.pragma('table_info(users)') as Array<{ name: string }>;
     if (!userColumns.some((column) => column.name === 'avatar_version')) {
@@ -405,7 +488,7 @@ export class SqliteRepository implements Repository {
            VALUES (?, ?, 'owner', ?)`,
         )
         .run(input.id, input.ownerId, input.createdAt);
-      return { ...input, memberCount: 1 };
+      return { ...input, memberCount: 1, myPermissions: ALL_PERMISSIONS };
     });
     return create();
   }
@@ -413,7 +496,11 @@ export class SqliteRepository implements Repository {
   async listCommunitiesForUser(userId: string): Promise<Community[]> {
     const rows = this.db
       .prepare(
-        `SELECT communities.*, COUNT(all_members.user_id) AS member_count
+        `SELECT communities.*, COUNT(all_members.user_id) AS member_count,
+           mine.can_send_messages, mine.can_join_voice, mine.can_speak,
+           mine.can_create_invites, mine.can_delete_others_messages,
+           mine.can_manage_channels,
+           (SELECT role FROM users WHERE users.id = ?) AS my_server_role
          FROM communities
          JOIN memberships AS mine
            ON mine.community_id = communities.id AND mine.user_id = ?
@@ -422,8 +509,12 @@ export class SqliteRepository implements Repository {
          GROUP BY communities.id
          ORDER BY communities.created_at ASC`,
       )
-      .all(userId) as CommunityRow[];
-    return rows.map(toCommunity);
+      .all(userId, userId) as Array<CommunityRow & PermissionRow & { my_server_role: string }>;
+    return rows.map((row) => ({
+      ...toCommunity(row),
+      // A server admin can never be limited by membership permissions.
+      myPermissions: row.my_server_role === 'admin' ? ALL_PERMISSIONS : toPermissions(row),
+    }));
   }
 
   async findCommunityById(id: string): Promise<Community | undefined> {
@@ -549,6 +640,223 @@ export class SqliteRepository implements Repository {
             .all(channelId, options.limit)
     ) as MessageRow[];
     return rows.reverse().map(toMessage);
+  }
+
+  async renameCommunity(id: string, name: string): Promise<Community | undefined> {
+    const info = this.db.prepare('UPDATE communities SET name = ? WHERE id = ?').run(name, id);
+    return info.changes > 0 ? this.findCommunityById(id) : undefined;
+  }
+
+  async deleteCommunity(id: string): Promise<boolean> {
+    const remove = this.db.transaction((): boolean => {
+      const exists = this.db.prepare('SELECT id FROM communities WHERE id = ?').get(id);
+      if (!exists) return false;
+      // Explicit order inside one transaction; FK cascades are a backstop,
+      // not the mechanism, so a partial delete can never be observed.
+      this.db.prepare(
+        'DELETE FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE community_id = ?)',
+      ).run(id);
+      this.db.prepare('DELETE FROM invites WHERE community_id = ?').run(id);
+      this.db.prepare('DELETE FROM channels WHERE community_id = ?').run(id);
+      this.db.prepare('DELETE FROM memberships WHERE community_id = ?').run(id);
+      this.db.prepare('DELETE FROM communities WHERE id = ?').run(id);
+      return true;
+    });
+    return remove();
+  }
+
+  async listMembers(communityId: string): Promise<CommunityMember[]> {
+    const rows = this.db.prepare(
+      `SELECT users.*,
+         EXISTS(SELECT 1 FROM avatars WHERE avatars.user_id = users.id) AS has_avatar,
+         memberships.role AS membership_role, memberships.created_at AS joined_at,
+         ${PERMISSION_COLUMNS}
+       FROM memberships JOIN users ON users.id = memberships.user_id
+       WHERE memberships.community_id = ?
+       ORDER BY memberships.created_at ASC, users.username ASC`,
+    ).all(communityId) as Array<
+      UserRow & { membership_role: MembershipRole; joined_at: string } & PermissionRow
+    >;
+    return rows.map((row) => ({
+      user: toUser(row),
+      membershipRole: row.membership_role,
+      joinedAt: row.joined_at,
+      permissions: row.role === 'admin' ? ALL_PERMISSIONS : toPermissions(row),
+    }));
+  }
+
+  async getPermissions(
+    communityId: string, userId: string,
+  ): Promise<MemberPermissions | undefined> {
+    const row = this.db.prepare(
+      `SELECT ${PERMISSION_COLUMNS}, users.role AS server_role
+       FROM memberships JOIN users ON users.id = memberships.user_id
+       WHERE memberships.community_id = ? AND memberships.user_id = ?`,
+    ).get(communityId, userId) as (PermissionRow & { server_role: string }) | undefined;
+    if (!row) return undefined;
+    return row.server_role === 'admin' ? ALL_PERMISSIONS : toPermissions(row);
+  }
+
+  async setPermissions(
+    communityId: string, userId: string, permissions: MemberPermissions,
+  ): Promise<'updated' | 'not_member' | 'admin_protected'> {
+    const update = this.db.transaction((): 'updated' | 'not_member' | 'admin_protected' => {
+      const target = this.db.prepare(
+        `SELECT users.role AS server_role FROM memberships
+         JOIN users ON users.id = memberships.user_id
+         WHERE memberships.community_id = ? AND memberships.user_id = ?`,
+      ).get(communityId, userId) as { server_role: string } | undefined;
+      if (!target) return 'not_member';
+      if (target.server_role === 'admin') return 'admin_protected';
+      this.db.prepare(
+        `UPDATE memberships SET can_send_messages = ?, can_join_voice = ?,
+           can_speak = ?, can_create_invites = ?, can_delete_others_messages = ?,
+           can_manage_channels = ?
+         WHERE community_id = ? AND user_id = ?`,
+      ).run(
+        permissions.sendMessages ? 1 : 0,
+        permissions.joinVoice ? 1 : 0,
+        permissions.speak ? 1 : 0,
+        permissions.createInvites ? 1 : 0,
+        permissions.deleteOthersMessages ? 1 : 0,
+        permissions.manageChannels ? 1 : 0,
+        communityId, userId,
+      );
+      return 'updated';
+    });
+    return update();
+  }
+
+  async removeMember(
+    communityId: string,
+    userId: string,
+  ): Promise<'removed' | 'not_member' | 'admin_protected'> {
+    const remove = this.db.transaction((): 'removed' | 'not_member' | 'admin_protected' => {
+      const target = this.db.prepare(
+        `SELECT users.role AS server_role FROM memberships
+         JOIN users ON users.id = memberships.user_id
+         WHERE memberships.community_id = ? AND memberships.user_id = ?`,
+      ).get(communityId, userId) as { server_role: string } | undefined;
+      if (!target) return 'not_member';
+      // A server admin keeps access to every community they manage;
+      // removing them here would be a lie, so refuse it outright.
+      if (target.server_role === 'admin') return 'admin_protected';
+      this.db.prepare('DELETE FROM memberships WHERE community_id = ? AND user_id = ?')
+        .run(communityId, userId);
+      return 'removed';
+    });
+    return remove();
+  }
+
+  async leaveCommunity(
+    communityId: string,
+    userId: string,
+  ): Promise<'left' | 'not_member' | 'last_member'> {
+    const leave = this.db.transaction((): 'left' | 'not_member' | 'last_member' => {
+      const mine = this.db.prepare(
+        'SELECT role FROM memberships WHERE community_id = ? AND user_id = ?',
+      ).get(communityId, userId) as { role: MembershipRole } | undefined;
+      if (!mine) return 'not_member';
+      const others = this.db.prepare(
+        `SELECT user_id FROM memberships
+         WHERE community_id = ? AND user_id != ?
+         ORDER BY created_at ASC, user_id ASC`,
+      ).all(communityId, userId) as Array<{ user_id: string }>;
+      if (others.length === 0) return 'last_member';
+      this.db.prepare('DELETE FROM memberships WHERE community_id = ? AND user_id = ?')
+        .run(communityId, userId);
+      if (mine.role === 'owner') {
+        const nextOwner = others[0]!.user_id;
+        this.db.prepare(
+          "UPDATE memberships SET role = 'owner' WHERE community_id = ? AND user_id = ?",
+        ).run(communityId, nextOwner);
+        this.db.prepare('UPDATE communities SET owner_id = ? WHERE id = ?')
+          .run(nextOwner, communityId);
+      }
+      return 'left';
+    });
+    return leave();
+  }
+
+  async renameChannel(id: string, name: string): Promise<Channel | undefined> {
+    const info = this.db.prepare('UPDATE channels SET name = ? WHERE id = ?').run(name, id);
+    return info.changes > 0 ? this.findChannelById(id) : undefined;
+  }
+
+  async deleteChannel(id: string): Promise<boolean> {
+    const remove = this.db.transaction((): boolean => {
+      const exists = this.db.prepare('SELECT id FROM channels WHERE id = ?').get(id);
+      if (!exists) return false;
+      this.db.prepare('DELETE FROM messages WHERE channel_id = ?').run(id);
+      this.db.prepare('DELETE FROM channels WHERE id = ?').run(id);
+      return true;
+    });
+    return remove();
+  }
+
+  async findMessageById(id: string): Promise<ChatMessage | undefined> {
+    const row = this.db.prepare(`${MESSAGE_SELECT} WHERE messages.id = ?`).get(id) as
+      | MessageRow | undefined;
+    return row ? toMessage(row) : undefined;
+  }
+
+  async updateMessage(
+    id: string, body: string, editedAt: string,
+  ): Promise<ChatMessage | undefined> {
+    const info = this.db.prepare(
+      'UPDATE messages SET body = ?, edited_at = ? WHERE id = ?',
+    ).run(body, editedAt, id);
+    return info.changes > 0 ? this.findMessageById(id) : undefined;
+  }
+
+  async deleteMessage(id: string): Promise<boolean> {
+    return this.db.prepare('DELETE FROM messages WHERE id = ?').run(id).changes > 0;
+  }
+
+  async listInvites(communityId: string, nowIso: string): Promise<InviteStatus[]> {
+    const rows = this.db.prepare(
+      'SELECT * FROM invites WHERE community_id = ? ORDER BY created_at DESC',
+    ).all(communityId) as InviteRow[];
+    return rows.map((row) => ({
+      id: row.id,
+      communityId: row.community_id,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+      active: row.expires_at > nowIso,
+    }));
+  }
+
+  async deleteInvite(communityId: string, inviteId: string): Promise<boolean> {
+    return this.db.prepare('DELETE FROM invites WHERE community_id = ? AND id = ?')
+      .run(communityId, inviteId).changes > 0;
+  }
+
+  async updateDisplayName(userId: string, displayName: string): Promise<User | undefined> {
+    const info = this.db.prepare('UPDATE users SET display_name = ? WHERE id = ?')
+      .run(displayName, userId);
+    return info.changes > 0 ? this.findUserById(userId) : undefined;
+  }
+
+  async findStoredUserById(id: string): Promise<StoredUser | undefined> {
+    const row = this.db.prepare(`${USER_SELECT} WHERE users.id = ?`).get(id) as
+      | UserRow | undefined;
+    return row ? { ...toUser(row), passwordHash: row.password_hash } : undefined;
+  }
+
+  async changePassword(
+    userId: string, passwordHash: string, keepTokenHash: string,
+  ): Promise<boolean> {
+    const change = this.db.transaction((): boolean => {
+      const info = this.db.prepare('UPDATE users SET password_hash = ? WHERE id = ?')
+        .run(passwordHash, userId);
+      if (info.changes === 0) return false;
+      // Every other device is signed out; the session that proved the
+      // current password stays alive so the user is not kicked mid-flow.
+      this.db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?')
+        .run(userId, keepTokenHash);
+      return true;
+    });
+    return change();
   }
 
   async createInvite(input: StoredInvite): Promise<void> {
