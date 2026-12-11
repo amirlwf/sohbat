@@ -4,6 +4,51 @@ export interface User {
   displayName: string;
   role: 'user' | 'admin';
   createdAt: string;
+  hasAvatar?: boolean;
+  avatarVersion?: number;
+}
+
+export interface MemberPermissions {
+  sendMessages: boolean;
+  joinVoice: boolean;
+  speak: boolean;
+  createInvites: boolean;
+  deleteOthersMessages: boolean;
+  manageChannels: boolean;
+}
+
+export interface CommunityMember {
+  user: User;
+  membershipRole: 'owner' | 'member';
+  joinedAt: string;
+  permissions: MemberPermissions;
+}
+
+export interface InviteStatus {
+  id: string;
+  communityId: string;
+  createdAt: string;
+  expiresAt: string;
+  active: boolean;
+}
+
+export interface ChatMessageAuthor {
+  id: string;
+  username: string;
+  displayName: string;
+  hasAvatar: boolean;
+  avatarVersion: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  seq: number;
+  channelId: string;
+  communityId: string;
+  author: ChatMessageAuthor;
+  body: string;
+  createdAt: string;
+  editedAt: string | null;
 }
 
 export interface Community {
@@ -12,6 +57,7 @@ export interface Community {
   ownerId: string;
   memberCount: number;
   createdAt: string;
+  myPermissions?: MemberPermissions;
 }
 
 export interface Channel {
@@ -55,4 +101,6 @@ export interface PresenceUser {
   username: string;
   displayName: string;
   role?: User['role'];
+  hasAvatar?: boolean;
+  avatarVersion?: number;
 }

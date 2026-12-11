@@ -32,6 +32,9 @@ import { addClientLog, clearClientLogs, clientLogsJson, installClientLogHandlers
 import type { ClientLogEntry } from './lib/clientLog';
 import { initials, parseInviteCode } from './lib/invite';
 import { canManageServer } from './lib/permissions';
+import { AccountSettings, Avatar, ChatPanel, ConfirmDialog, ManagementModal, MicSettingsUi } from './components';
+import { DEFAULT_MIC_SETTINGS, effectivePermissions, formatCallDuration, micCaptureOptions, micPublishDtx } from './lib/features';
+import type { MicSettings } from './lib/features';
 import { EMPTY_VOICE_STATS, extractVoiceStats, isMicEnabled } from './lib/voiceStats';
 import type { ByteSample, VoiceMode, VoiceStats } from './lib/voiceStats';
 import type { AdminErrorSummary, AdminOverview, Channel, Community, Invite, PresenceUser, User } from './types';
@@ -40,7 +43,7 @@ const APP_VERSION = '0.1';
 
 type View = 'app' | 'admin';
 type MobileTab = 'channels' | 'stage' | 'members';
-type ModalKind = 'community' | 'channel' | 'join' | 'invite' | 'settings' | null;
+type ModalKind = 'community' | 'channel' | 'join' | 'invite' | 'settings' | 'manage' | null;
 type VoiceConnection = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'not_configured' | 'error';
 
 interface VoiceParticipantView {
@@ -51,14 +54,6 @@ interface VoiceParticipantView {
   micMuted: boolean;
   quality: ConnectionQuality;
 }
-
-const MIC_CAPTURE = {
-  echoCancellation: true,
-  noiseSuppression: true,
-  autoGainControl: true,
-  channelCount: 1,
-  sampleRate: 48000,
-} as const;
 
 // Mono Opus with a high ceiling for speech. DTX saves bandwidth in silence
 // and RED adds redundancy so single lost packets do not chop words. The
@@ -368,6 +363,8 @@ function normalizePresence(raw: unknown): PresenceUser | null {
     username,
     displayName,
     role: candidate.role === 'admin' ? 'admin' : 'user',
+    hasAvatar: candidate.hasAvatar === true,
+    avatarVersion: typeof candidate.avatarVersion === 'number' ? candidate.avatarVersion : 0,
   };
 }
 
@@ -406,6 +403,24 @@ export default function App() {
   const [micPromptOpen, setMicPromptOpen] = useState(false);
   const [micPromptDismissed, setMicPromptDismissed] = useState(false);
   const [backgroundWarning, setBackgroundWarning] = useState('');
+  const [micSettings, setMicSettings] = useState<MicSettings>(() => {
+    try {
+      const raw = localStorage.getItem('sohbat.micSettings');
+      return raw ? { ...DEFAULT_MIC_SETTINGS, ...JSON.parse(raw) } : DEFAULT_MIC_SETTINGS;
+    } catch { return DEFAULT_MIC_SETTINGS; }
+  });
+  const [canSpeak, setCanSpeak] = useState(true);
+  const [connectedAt, setConnectedAt] = useState<number | null>(null);
+  const [callElapsed, setCallElapsed] = useState(0);
+  const [renameChannelTarget, setRenameChannelTarget] = useState<Channel | null>(null);
+  const [deleteChannelTarget, setDeleteChannelTarget] = useState<Channel | null>(null);
+  const canSpeakRef = useRef(true);
+  const micSettingsRef = useRef(micSettings);
+  micSettingsRef.current = micSettings;
+  const changeMicSettings = useCallback((next: MicSettings) => {
+    setMicSettings(next);
+    try { localStorage.setItem('sohbat.micSettings', JSON.stringify(next)); } catch { /* private mode */ }
+  }, []);
 
   const communityRef = useRef<string | null>(null);
   communityRef.current = communityId;
@@ -426,11 +441,15 @@ export default function App() {
     voiceConnection,
   };
   const memberNamesRef = useRef(new Map<string, string>());
+  const disconnectVoiceRef = useRef<() => Promise<void>>(async () => undefined);
+  const loadCommunitiesRef = useRef<() => Promise<void>>(async () => undefined);
 
   const community = communities.find((item) => item.id === communityId) ?? null;
   const channel = channels.find((item) => item.id === channelId) ?? null;
   const isVoice = channel?.type === 'voice';
   const isAdmin = canManageServer(user);
+  const permissions = effectivePermissions(user, community?.myPermissions);
+  const voiceChannelName = channels.find((item) => item.id === voiceChannelRef.current)?.name;
 
   const members = useMemo(() => {
     if (!user) return presence;
@@ -438,7 +457,7 @@ export default function App() {
       return presence.map((item) => (item.id === user.id ? { ...item, role: user.role } : item));
     }
     return [
-      { id: user.id, username: user.username, displayName: user.displayName, role: user.role },
+      { id: user.id, username: user.username, displayName: user.displayName, role: user.role, hasAvatar: user.hasAvatar, avatarVersion: user.avatarVersion },
       ...presence,
     ];
   }, [presence, user]);
@@ -449,6 +468,21 @@ export default function App() {
   const speaking = inVoice
     ? Boolean(localVoiceParticipant?.isSpeaking)
     : micOn && !muted && level > 0.08 && (mode === 'vad' || pttHeld);
+
+  useEffect(() => {
+    if (voiceConnection === 'connected' && connectedAt === null) setConnectedAt(Date.now());
+    if (voiceConnection === 'disconnected' || voiceConnection === 'error' || voiceConnection === 'not_configured') {
+      setConnectedAt(null);
+      setCallElapsed(0);
+    }
+  }, [voiceConnection, connectedAt]);
+  useEffect(() => {
+    if (!connectedAt) return;
+    const tick = () => setCallElapsed(Date.now() - connectedAt);
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [connectedAt]);
 
   const loadCommunities = useCallback(async (selectId?: string) => {
     setLoadingCommunities(true);
@@ -634,6 +668,7 @@ export default function App() {
           return;
         }
         const payload = (data.payload && typeof data.payload === 'object' ? data.payload : data) as Record<string, unknown>;
+        window.dispatchEvent(new CustomEvent('sohbat:ws', { detail: data }));
         if (data.type === 'presence.snapshot') {
           const list = (payload.users ?? payload.presence ?? data.users) as unknown;
           if (Array.isArray(list)) {
@@ -656,6 +691,31 @@ export default function App() {
           if (created?.id) {
             setCommunities((current) => (current.some((item) => item.id === created.id) ? current : [...current, created]));
           }
+        } else if (data.type === 'presence.updated') {
+          const updated = normalizePresence(payload);
+          if (updated) {
+            setPresence((current) => current.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)));
+          }
+        } else if (data.type === 'channel.updated') {
+          const updated = (payload.channel ?? payload) as Channel;
+          if (updated?.id) setChannels((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+        } else if (data.type === 'channel.deleted') {
+          const id = (payload.channelId ?? payload.id) as string | undefined;
+          if (id) {
+            setChannels((current) => current.filter((item) => item.id !== id));
+            if (voiceChannelRef.current === id) void disconnectVoiceRef.current();
+          }
+        } else if (data.type === 'community.updated') {
+          const updated = (payload.community ?? payload) as Community;
+          if (updated?.id) setCommunities((current) => current.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)));
+        } else if (data.type === 'community.deleted') {
+          const id = (payload.communityId ?? payload.id) as string | undefined;
+          if (id) {
+            setCommunities((current) => current.filter((item) => item.id !== id));
+            if (communityRef.current === id) { setCommunityId(null); void disconnectVoiceRef.current(); }
+          }
+        } else if (data.type === 'member.removed' || data.type === 'member.permissions_changed') {
+          void loadCommunitiesRef.current();
         }
       };
       socket.onclose = () => {
@@ -739,11 +799,12 @@ export default function App() {
     [cleanupRemoteAudio],
   );
 
+  disconnectVoiceRef.current = () => disconnectVoice();
+  loadCommunitiesRef.current = () => loadCommunities();
   useEffect(() => () => void disconnectVoice(), [disconnectVoice]);
 
-  useEffect(() => {
-    if (voiceChannelRef.current && voiceChannelRef.current !== channelId) void disconnectVoice();
-  }, [channelId, disconnectVoice]);
+  // Switching to a text channel keeps the voice call running; only an
+  // explicit leave, community switch or channel deletion ends it.
 
   const applyMicState = useCallback(() => {
     micQueueRef.current = micQueueRef.current
@@ -751,7 +812,11 @@ export default function App() {
         const room = roomRef.current;
         if (!room) return;
         const desired = isMicEnabled(controlsRef.current);
-        await room.localParticipant.setMicrophoneEnabled(desired, MIC_CAPTURE, MIC_PUBLISH);
+        await room.localParticipant.setMicrophoneEnabled(
+          desired && canSpeakRef.current,
+          micCaptureOptions(micSettingsRef.current),
+          { ...MIC_PUBLISH, dtx: micPublishDtx(micSettingsRef.current) },
+        );
         snapshotParticipants(room);
       })
       .catch((err: unknown) => {
@@ -812,6 +877,11 @@ export default function App() {
 
   async function connectVoice() {
     if (!channel || !isVoice) return;
+    if (!permissions.joinVoice) {
+      setVoiceConnection('error');
+      setVoiceError('مجوز ورود به کانال صوتی در این جمع را نداری.');
+      return;
+    }
     if (micPermission !== 'granted') {
       const state = await askMicPermission();
       if (state !== 'granted') {
@@ -841,12 +911,15 @@ export default function App() {
     let localTrack: LocalAudioTrack | null = null;
     try {
       const data = await api.voiceToken(targetChannelId);
+      const speakAllowed = data.canSpeak !== false;
+      setCanSpeak(speakAllowed);
+      canSpeakRef.current = speakAllowed;
       if (isStale()) return;
       // The mic test holds the device separately, so it stops before joining.
       stopMic();
       const { Room, RoomEvent, createLocalAudioTrack } = await import('livekit-client');
       if (isStale()) return;
-      localTrack = await createLocalAudioTrack(MIC_CAPTURE);
+      localTrack = await createLocalAudioTrack(micCaptureOptions(micSettingsRef.current));
       if (isStale()) {
         localTrack.stop();
         return;
@@ -867,8 +940,8 @@ export default function App() {
         // audio-only room, so both stay off.
         adaptiveStream: false,
         dynacast: false,
-        audioCaptureDefaults: MIC_CAPTURE,
-        publishDefaults: MIC_PUBLISH,
+        audioCaptureDefaults: micCaptureOptions(micSettingsRef.current),
+        publishDefaults: { ...MIC_PUBLISH, dtx: micPublishDtx(micSettingsRef.current) },
         stopLocalTrackOnUnpublish: true,
       });
       const activeRoom = room;
@@ -970,7 +1043,13 @@ export default function App() {
         await activeRoom.disconnect(true).catch(() => undefined);
         return;
       }
-      await activeRoom.localParticipant.publishTrack(localTrack, MIC_PUBLISH);
+      if (speakAllowed) {
+        await activeRoom.localParticipant.publishTrack(localTrack, {
+          ...MIC_PUBLISH, dtx: micPublishDtx(micSettingsRef.current),
+        });
+      } else {
+        localTrack.stop();
+      }
       if (isStale()) {
         await activeRoom.disconnect(true).catch(() => undefined);
         return;
@@ -1037,7 +1116,7 @@ export default function App() {
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        audio: micCaptureOptions(micSettingsRef.current),
       });
       streamRef.current = stream;
       const ctx = new AudioContext();
@@ -1173,8 +1252,9 @@ export default function App() {
           <button type="button" className="rail-item" onClick={() => logout()} aria-label="خروج" title="خروج">
             <Icon name="logout" />
           </button>
-          <div className="rail-avatar" title={`${user.displayName} (${user.username})`}>
-            {initials(user.displayName)}
+          <div title={`${user.displayName} (${user.username})`}>
+            <Avatar userId={user.id} name={user.displayName} hasAvatar={user.hasAvatar}
+              avatarVersion={user.avatarVersion} className="rail-avatar" />
           </div>
         </div>
       </nav>
@@ -1200,8 +1280,8 @@ export default function App() {
                     <p>{community.memberCount.toLocaleString('fa-IR')} عضو</p>
                   </div>
                 </header>
-                {isAdmin ? (
-                  <div className="channel-actions">
+                <div className="channel-actions">
+                  {permissions.createInvites && (
                     <button
                       type="button"
                       className="btn btn-soft"
@@ -1218,24 +1298,30 @@ export default function App() {
                     >
                       <Icon name="ticket" /> دعوت
                     </button>
+                  )}
+                  {permissions.manageChannels && (
                     <button type="button" className="btn btn-soft" onClick={() => setModal('channel')}>
                       <Icon name="plus" /> کانال
                     </button>
-                  </div>
-                ) : (
-                  <p className="management-note">ساخت کانال و دعوت با ادمین است.</p>
+                  )}
+                  <button type="button" className="btn btn-soft" onClick={() => setModal('manage')}>
+                    <Icon name="users" /> اعضا و مجوزها
+                  </button>
+                </div>
+                {!permissions.createInvites && !permissions.manageChannels && (
+                  <p className="management-note">ساخت کانال و دعوت در این جمع برای تو فعال نیست.</p>
                 )}
                 {loadingChannels ? (
                   <p className="state-text" aria-busy="true">در حال آوردن کانال‌ها...</p>
                 ) : channels.length === 0 ? (
                   <div className="empty-box">
                     <p>هنوز کانالی نیست.</p>
-                    {isAdmin ? (
+                    {permissions.manageChannels ? (
                       <button type="button" className="btn btn-primary" onClick={() => setModal('channel')}>
                         اولین کانال را بساز
                       </button>
                     ) : (
-                      <p>ادمین باید اولین کانال را بسازد.</p>
+                      <p>کسی که مجوز مدیریت کانال دارد باید اولین کانال را بسازد.</p>
                     )}
                   </div>
                 ) : (
@@ -1248,6 +1334,9 @@ export default function App() {
                         setChannelId(id);
                         setMobileTab('stage');
                       }}
+                      canManage={permissions.manageChannels}
+                      onRename={(item) => setRenameChannelTarget(item)}
+                      onDelete={(item) => setDeleteChannelTarget(item)}
                     />
                     <ChannelGroup
                       title="کانال‌های متنی"
@@ -1257,6 +1346,9 @@ export default function App() {
                         setChannelId(id);
                         setMobileTab('stage');
                       }}
+                      canManage={permissions.manageChannels}
+                      onRename={(item) => setRenameChannelTarget(item)}
+                      onDelete={(item) => setDeleteChannelTarget(item)}
                     />
                   </>
                 )}
@@ -1280,7 +1372,7 @@ export default function App() {
               </div>
             )}
             <footer className="self-bar">
-              <span className="avatar">{initials(user.displayName)}</span>
+              <Avatar userId={user.id} name={user.displayName} hasAvatar={user.hasAvatar} avatarVersion={user.avatarVersion} />
               <span className="self-meta">
                 <strong>
                   {user.displayName} {isAdmin && <AdminBadge />}
@@ -1340,7 +1432,7 @@ export default function App() {
                     ? 'از ستون کانال‌ها یکی را انتخاب کن یا کانال تازه بساز.'
                     : 'از ستون کانال‌ها یکی را انتخاب کن. ساخت کانال با ادمین است.'}
                 </p>
-                {isAdmin && (
+                {permissions.manageChannels && (
                   <button type="button" className="btn btn-primary" onClick={() => setModal('channel')}>
                     ساخت کانال
                   </button>
@@ -1438,7 +1530,7 @@ export default function App() {
                           const isSelf = member.id === user.id;
                           return (
                             <article key={member.id} className={`tile${isSelf && speaking ? ' is-speaking' : ''}`}>
-                              <span className="tile-avatar">{initials(member.displayName)}</span>
+                              <Avatar userId={member.id} name={member.displayName} hasAvatar={member.hasAvatar} avatarVersion={member.avatarVersion} className="tile-avatar" />
                               <strong>
                                 {member.displayName}
                                 {isSelf ? ' (تو)' : ''} {member.role === 'admin' && <AdminBadge />}
@@ -1453,11 +1545,7 @@ export default function App() {
                         })}
                   </section>
                 ) : (
-                  <section className="stage-empty">
-                    <Icon name="hash" />
-                    <h2>چت متنی هنوز وصل نیست</h2>
-                    <p>در این فاز کانال متنی ساخته می‌شود، ولی پیام‌رسانی آن در فاز بعد می‌آید. برای صحبت، یک کانال صدا انتخاب کن.</p>
-                  </section>
+                  <ChatPanel channel={channel} user={user} permissions={permissions} />
                 )}
 
                 <section className="voice-console" aria-label="کنترل‌های صدا">
@@ -1469,12 +1557,12 @@ export default function App() {
                         if (!muted) setPttHeld(false);
                         setMuted((value) => !value);
                       }}
-                      disabled={!isVoice}
+                      disabled={!isVoice && !inVoice}
                       aria-pressed={muted}
                       title={!isVoice ? 'در کانال متنی کنترل صدا فعال نیست' : undefined}
                     >
                       <Icon name={muted ? 'micOff' : 'mic'} />
-                      {muted ? 'باز کردن میکروفون' : 'بستن میکروفون'}
+                      {inVoice && !canSpeak ? 'فقط شنونده' : muted ? 'باز کردن میکروفون' : 'بستن میکروفون'}
                     </button>
                     <button
                       type="button"
@@ -1486,7 +1574,7 @@ export default function App() {
                           setMuted(true);
                         }
                       }}
-                      disabled={!isVoice}
+                      disabled={!isVoice && !inVoice}
                       aria-pressed={deafened}
                       title={!isVoice ? 'در کانال متنی کنترل صدا فعال نیست' : undefined}
                     >
@@ -1502,7 +1590,7 @@ export default function App() {
                           setMode('vad');
                         }}
                         aria-pressed={mode === 'vad'}
-                        disabled={!isVoice}
+                        disabled={!isVoice && !inVoice}
                       >
                         خودکار
                       </button>
@@ -1514,7 +1602,7 @@ export default function App() {
                           setMode('ptt');
                         }}
                         aria-pressed={mode === 'ptt'}
-                        disabled={!isVoice}
+                        disabled={!isVoice && !inVoice}
                       >
                         نگه‌دار و بگو
                       </button>
@@ -1585,7 +1673,13 @@ export default function App() {
                         {!isVoice && 'برای تماس، یک کانال صدا انتخاب کن.'}
                         {isVoice && voiceConnection === 'disconnected' && 'به این کانال وصل نیستی. برای صحبت با بقیه وارد تماس شو.'}
                         {isVoice && voiceConnection === 'connecting' && 'در حال وصل شدن به سرور صدا...'}
-                        {isVoice && voiceConnection === 'connected' && (deafened ? 'وصل هستی و صدای بقیه قطع است.' : 'وصل هستی و صدای بقیه را می‌شنوی.')}
+                        {voiceConnection === 'connected' && (
+                          <>
+                            {voiceChannelName && !isVoice ? `در تماس ${voiceChannelName} هستی و هم‌زمان چت می‌کنی. ` : ''}
+                            {deafened ? 'وصل هستی و صدای بقیه قطع است.' : !canSpeak ? 'وصل هستی و فقط شنونده‌ای؛ مجوز صحبت نداری.' : 'وصل هستی و صدای بقیه را می‌شنوی.'}
+                            {' '}مدت تماس: <bdi>{formatCallDuration(callElapsed)}</bdi>
+                          </>
+                        )}
                         {isVoice && voiceConnection === 'reconnecting' && 'اتصال قطع شده و در حال وصل شدن دوباره است...'}
                         {isVoice && voiceConnection === 'not_configured' && 'سرور صدا هنوز پیکربندی نشده است.'}
                         {isVoice && voiceConnection === 'error' && (voiceError || 'اتصال به سرور صدا انجام نشد. دوباره تلاش کن.')}
@@ -1624,13 +1718,12 @@ export default function App() {
                           setVoiceError('');
                           void disconnectVoice();
                         }}
-                        disabled={!isVoice}
                       >
                         {voiceConnection === 'connecting' ? 'لغو اتصال' : 'خروج از تماس'}
                       </button>
                     ) : (
-                      <button type="button" className="btn btn-primary" onClick={() => void connectVoice()} disabled={!isVoice}>
-                        ورود به تماس صوتی
+                      <button type="button" className="btn btn-primary" onClick={() => void connectVoice()} disabled={!isVoice || !permissions.joinVoice}>
+                        {permissions.joinVoice ? 'ورود به تماس صوتی' : 'مجوز ورود نداری'}
                       </button>
                     )}
                     <dl className="voice-stats" aria-label="آمار اندازه‌گیری شده تماس">
@@ -1678,7 +1771,7 @@ export default function App() {
               <ul className="member-list">
                 {members.map((member) => (
                   <li key={member.id}>
-                    <span className="avatar">{initials(member.displayName)}</span>
+                    <Avatar userId={member.id} name={member.displayName} hasAvatar={member.hasAvatar} avatarVersion={member.avatarVersion} />
                     <span className="member-meta">
                       <strong>
                         {member.displayName}
@@ -1731,7 +1824,7 @@ export default function App() {
           }}
         />
       )}
-      {modal === 'channel' && community && isAdmin && (
+      {modal === 'channel' && community && permissions.manageChannels && (
         <ChannelModal
           onClose={() => setModal(null)}
           onSubmit={async (name, type) => {
@@ -1809,6 +1902,8 @@ export default function App() {
         <Modal title="تنظیمات صحبت" onClose={() => setModal(null)}>
           <div className="settings-stack">
             <Brand />
+            <AccountSettings user={user} onUserChanged={(next) => setUser(next)} />
+            <MicSettingsUi settings={micSettings} onChange={changeMicSettings} />
             <AppIconChoice />
             <ServerAddressField onChanged={handleServerChanged} />
             <div>
@@ -1821,7 +1916,7 @@ export default function App() {
           </div>
         </Modal>
       )}
-      {modal === 'invite' && invite && isAdmin && (
+      {modal === 'invite' && invite && (
         <Modal title="کد دعوت" onClose={() => setModal(null)}>
           <p className="modal-text">این کد را برای رفیقت بفرست تا به جمع بپیوندد.</p>
           <div className="invite-code" dir="ltr">
@@ -1848,6 +1943,52 @@ export default function App() {
           </button>
         </Modal>
       )}
+      {modal === 'manage' && community && (
+        <ManagementModal
+          community={community}
+          user={user}
+          permissions={permissions}
+          onClose={() => setModal(null)}
+          onChanged={() => void loadCommunities(community.id)}
+          onGone={() => {
+            setModal(null);
+            void disconnectVoice();
+            setCommunityId(null);
+            void loadCommunities();
+          }}
+        />
+      )}
+      {renameChannelTarget && (
+        <NameModal
+          title="تغییر نام کانال"
+          label="نام تازه کانال"
+          placeholder={renameChannelTarget.name}
+          submitLabel="ذخیره نام"
+          onClose={() => setRenameChannelTarget(null)}
+          onSubmit={async (name) => {
+            const data = await api.renameChannel(renameChannelTarget.id, name);
+            setChannels((current) => current.map((item) => (item.id === data.channel.id ? data.channel : item)));
+            setRenameChannelTarget(null);
+            setNotice(`نام کانال به ${data.channel.name} عوض شد.`);
+          }}
+        />
+      )}
+      {deleteChannelTarget && (
+        <ConfirmDialog
+          title="حذف کانال"
+          body={`${deleteChannelTarget.name} برای همیشه حذف می‌شود${deleteChannelTarget.type === 'text' ? ' و همه پیام‌هایش پاک می‌شود' : ''}. برگشتی ندارد.`}
+          confirmLabel="حذف کانال"
+          onCancel={() => setDeleteChannelTarget(null)}
+          onConfirm={async () => {
+            await api.deleteChannel(deleteChannelTarget.id);
+            if (voiceChannelRef.current === deleteChannelTarget.id) await disconnectVoice();
+            setChannels((current) => current.filter((item) => item.id !== deleteChannelTarget.id));
+            if (channelId === deleteChannelTarget.id) setChannelId(null);
+            setDeleteChannelTarget(null);
+            setNotice('کانال حذف شد.');
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -1857,11 +1998,17 @@ function ChannelGroup({
   items,
   activeId,
   onSelect,
+  canManage = false,
+  onRename,
+  onDelete,
 }: {
   title: string;
   items: Channel[];
   activeId: string | null;
   onSelect: (id: string) => void;
+  canManage?: boolean;
+  onRename?: (channel: Channel) => void;
+  onDelete?: (channel: Channel) => void;
 }) {
   if (items.length === 0) return null;
   return (
@@ -1869,11 +2016,19 @@ function ChannelGroup({
       <h2>{title}</h2>
       <ul>
         {items.map((item) => (
-          <li key={item.id}>
+          <li key={item.id} className="channel-row">
             <button type="button" className={item.id === activeId ? 'is-active' : ''} onClick={() => onSelect(item.id)} aria-current={item.id === activeId ? 'true' : undefined}>
               <Icon name={item.type === 'voice' ? 'volume' : 'hash'} />
               <span>{item.name}</span>
             </button>
+            {canManage && (
+              <span className="channel-row-actions">
+                <button type="button" className="mini-btn" aria-label={`تغییر نام ${item.name}`}
+                  onClick={() => onRename?.(item)}>نام</button>
+                <button type="button" className="mini-btn is-danger" aria-label={`حذف ${item.name}`}
+                  onClick={() => onDelete?.(item)}>حذف</button>
+              </span>
+            )}
           </li>
         ))}
       </ul>
